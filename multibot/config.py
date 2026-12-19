@@ -84,8 +84,12 @@ def load_settings() -> Settings:
     raw_target_chat = (
         os.getenv("MULTIBOT_TARGET_CHAT_ID")
         or os.getenv("ZAMENY_CHAT_ID")
-        or "-1001234567890"
+        or ""
     ).strip()
+    if not raw_target_chat:
+        raise SystemExit(
+            "Не задан MULTIBOT_TARGET_CHAT_ID (id чата/группы замен) в .env"
+        )
     try:
         target_chat_id = int(raw_target_chat)
     except ValueError as exc:

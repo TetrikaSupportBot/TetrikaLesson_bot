@@ -108,13 +108,16 @@ def load_worker_config(settings: Settings) -> WorkerConfig:
     raw_topic = (
         os.getenv("MULTIBOT_TARGET_TOPIC_ID")
         or os.getenv("ZAMENY_TOPIC_ID")
-        or "1234"
+        or ""
     ).strip()
+    if not raw_topic:
+        raise SystemExit("Не задан MULTIBOT_TARGET_TOPIC_ID (id темы замен) в .env")
     try:
         topic_id = int(raw_topic)
     except ValueError:
-        log.warning("Тема замен должна быть числом, получено %r — беру 1234", raw_topic)
-        topic_id = 1234
+        raise SystemExit(
+            f"MULTIBOT_TARGET_TOPIC_ID должен быть целым числом, получено {raw_topic!r}"
+        )
 
     reply_text = (
         os.getenv("MULTIBOT_REPLY_TEXT")

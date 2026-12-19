@@ -346,6 +346,8 @@ API_ID=123456
 API_HASH=api_hash
 MULTIBOT_TARGET_CHAT_ID=-100...
 MULTIBOT_TARGET_CHAT_TITLE=Рабочий чат
+# Необязательно: получатели всех заявок без фильтра доступности
+# MULTIBOT_ALL_OFFERS_USER_IDS=123456789,987654321
 MULTIBOT_FLOW_TIMEOUT_SEC=300
 TETRIKA_TIMEOUT_SEC=20
 ```
@@ -355,6 +357,8 @@ TETRIKA_TIMEOUT_SEC=20
 ```env
 MULTIBOT_ZAMENY_ENABLED=1
 MULTIBOT_TARGET_TOPIC_ID=1234
+# ID сотрудников, чьи сообщения считаются заявками (через запятую)
+ZAMENY_STAFF_IDS=123456789,987654321
 MULTIBOT_REPLY_TEXT=Могу взять
 MULTIBOT_REPLY_WITH_DETAILS=1
 # Необязательное глобальное переопределение автоответа (иначе users.auto_reply):

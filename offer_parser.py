@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
@@ -15,19 +16,27 @@ from typing import Optional
 
 MSK = timezone(timedelta(hours=3))
 
-# Кто публикует заявки (менеджеры/админы ветки). Проверено по выгрузке за 2 мес.
-STAFF_IDS = frozenset({
-    700000011,  # Сотрудник @staff
-    700000012,   # Сотрудник @staff
-    700000013,  # Сотрудник @staff
-    700000014,  # Сотрудник
-    700000015,  # Сотрудник @staff
-    700000003,   # Сотрудник @staff
-    700000016,   # 2004 @staff
-    700000017,   # staff @staff
-    700000018,   # Сотрудник @staff
-    700000019,  # Staff @staff
-})
+
+def _parse_staff_ids() -> frozenset[int]:
+    raw = os.getenv("ZAMENY_STAFF_IDS") or ""
+    out: set[int] = set()
+    for part in re.split(r"[,;\s]+", raw.strip()):
+        if part.isdigit():
+            out.add(int(part))
+    return frozenset(out)
+
+
+# ID сотрудников, публикующих заявки. Задаётся в .env (ZAMENY_STAFF_IDS),
+# в коде не хранится. Если список пуст — автор сообщения не проверяется.
+STAFF_IDS = _parse_staff_ids()
+
+
+def _offer_root_topic() -> Optional[int]:
+    raw = (os.getenv("ZAMENY_TOPIC_ID") or os.getenv("MULTIBOT_TARGET_TOPIC_ID") or "").strip()
+    return int(raw) if raw.isdigit() else None
+
+
+OFFER_ROOT_TOPIC_ID = _offer_root_topic()
 
 # Канонические названия предметов — как в сообщении Тетрики:
 #   «Визуальное программирование блочные языки» — Scratch 1-2 класс
@@ -1335,6 +1344,8 @@ def parse_message(
 
 
 def is_offer_sender(sender_id: Optional[int]) -> bool:
+    if not STAFF_IDS:
+        return sender_id is not None
     return sender_id in STAFF_IDS
 
 
@@ -1363,10 +1374,12 @@ _PERSONAL_RE = re.compile(
 def is_offer_message(text: str, sender_id: Optional[int] = None, reply_to: Optional[int] = None) -> bool:
     """Общая заявка на замену/новую группу (а не реплика в диалоге с преподавателем).
 
-    sender_id — id автора; если передан и автор не из STAFF_IDS, сообщение не считаем заявкой.
-    reply_to — id сообщения, на которое это ответ (для форум-топика корень = 1234).
+    sender_id — id автора; если задан ZAMENY_STAFF_IDS и автор не из списка,
+    сообщение не считаем заявкой.
+    reply_to — id сообщения, на которое это ответ (корень форум-топика задаётся
+    через ZAMENY_TOPIC_ID / MULTIBOT_TARGET_TOPIC_ID).
     """
-    if sender_id is not None and sender_id not in STAFF_IDS:
+    if STAFF_IDS and sender_id is not None and sender_id not in STAFF_IDS:
         return False
     txt = text.strip()
     if not txt:
@@ -1376,7 +1389,9 @@ def is_offer_message(text: str, sender_id: Optional[int] = None, reply_to: Optio
     if _OFFER_HEADER_RE.search(txt):
         return True
     # короткие «голые» объявления вроде «Scratch_640 NEW 1-2 класс (60 минут) 15:00 — 16:00»
-    top_level = reply_to in (None, 1234)
+    top_level = reply_to is None or (
+        OFFER_ROOT_TOPIC_ID is not None and reply_to == OFFER_ROOT_TOPIC_ID
+    )
     if top_level and len(txt) <= 600 and bool(find_groups(txt)) and bool(re.search(r"\d{1,2}:\d{2}", txt)):
         return True
     return False

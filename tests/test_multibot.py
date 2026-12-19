@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import shutil
 import sqlite3
 import sys
@@ -11,6 +12,10 @@ from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+
+os.environ.setdefault("ZAMENY_STAFF_IDS", "700000003")
+os.environ.setdefault("MULTIBOT_ALL_OFFERS_USER_IDS", "700000001")
+os.environ.setdefault("MULTIBOT_TARGET_TOPIC_ID", "1234")
 
 import availability as av  # noqa: E402
 import match_ksenia  # noqa: E402
@@ -573,7 +578,7 @@ assert asyncio.run(deliver_notification(fb_night, db, night_row, now=DAYTIME_NOW
 assert len(fb_night.sent) == 1
 print("quiet hours notifier OK")
 
-# 9) Ксения (700000001) получает в бот все заявки без фильтра доступности/предметов
+# 9) Получатель всех заявок (700000001) получает в бот все заявки без фильтра доступности/предметов
 KSENIA_ID = 700000001
 assert rules.always_notify_user_ids() == {KSENIA_ID}
 make_user(KSENIA_ID, [], True, True, custom='{"1":[["09:00","10:00"]]}')

@@ -22,6 +22,7 @@ os.environ["MULTIBOT_REPLY_WITH_DETAILS"] = "1"
 os.environ["MULTIBOT_HEARTBEAT_SEC"] = "3600"
 os.environ["MULTIBOT_ZAMENY_AUTO_REPLY"] = "1"
 os.environ["MULTIBOT_ADMIN_IDS"] = "700000002"
+os.environ["ZAMENY_STAFF_IDS"] = "700000003"
 
 import delivery_rules as rules  # noqa: E402
 from multibot.db import Database  # noqa: E402

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -13,6 +14,8 @@ from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+
+os.environ.setdefault("MULTIBOT_TARGET_TOPIC_ID", "1234")
 
 from offer_parser import MSK  # noqa: E402
 from zameny_bot import (  # noqa: E402

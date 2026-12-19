@@ -15,10 +15,6 @@ MSK = timezone(timedelta(hours=3))
 QUIET_START_HOUR = 22
 QUIET_END_HOUR = 8
 
-# По умолчанию все заявки (как отчёты) в чат с ботом получает Ксения.
-DEFAULT_ALL_OFFERS_USER_IDS = (700000001,)
-
-
 def to_msk(now: Optional[datetime] = None) -> datetime:
     """Приводит момент времени к МСК (naive считается уже московским)."""
     if now is None:
@@ -52,12 +48,12 @@ def quiet_hours_text() -> str:
 def always_notify_user_ids() -> set[int]:
     """Telegram ID получателей, которым уведомления идут по всем заявкам.
 
-    Задаётся env MULTIBOT_ALL_OFFERS_USER_IDS (через запятую); по умолчанию —
-    Ксения (700000001). none/off/нет — отключить.
+    Задаётся env MULTIBOT_ALL_OFFERS_USER_IDS (через запятую). Если не задан
+    или равен none/off/нет — таких получателей нет.
     """
     raw = os.getenv("MULTIBOT_ALL_OFFERS_USER_IDS")
     if raw is None or not raw.strip():
-        return set(DEFAULT_ALL_OFFERS_USER_IDS)
+        return set()
     text = raw.strip().lower()
     if text in {"none", "off", "нет", "выкл", "выкл.", "-", "0"}:
         return set()

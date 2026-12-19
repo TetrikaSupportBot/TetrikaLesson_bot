@@ -4,7 +4,7 @@ r"""Бот-наблюдатель за веткой «Отмены/замены�
   * DRY-RUN (ZAMENY_AUTO_REPLY=0, по умолчанию): только разбор, подбор по окнам
     Ксении и отчёты в REPORT_CHAT_ID; в группу ничего не отправляется.
   * РАБОЧИЙ РЕЖИМ (ZAMENY_AUTO_REPLY=1): на каждую подходящую заявку отвечает
-    в группе «Могу взять: ...» (ответ в тему 1234), бронирует интервал урока
+    в группе «Могу взять: ...» (ответ в тему замен), бронирует интервал урока
     у себя в SQLite, чтобы не взять два пересекающихся урока, и присылает отчёт
     в REPORT_CHAT_ID. Дополнительно раз в час шлёт heartbeat: связь с Telegram,
     свежесть расписания/куки Тетрики, сколько заявок обработано и сколько
@@ -488,8 +488,8 @@ def evaluate_message(
     reply_to: Optional[int],
     free_by_day: dict,
     reply_text: str = "Могу взять",
-    this_chat_id: int = -1001234567890,
-    topic_id: int = 1234,
+    this_chat_id: int = 0,
+    topic_id: int = 0,
     check_offer: bool = True,
     allowed_subjects: Optional[Iterable[str]] = None,
 ) -> OfferDecision:
@@ -1211,7 +1211,7 @@ class ZamenyBot:
             if self.topic_of(event) != self.topic_id:
                 return
             sender_id = event.sender_id
-            if sender_id not in STAFF_IDS:
+            if STAFF_IDS and sender_id not in STAFF_IDS:
                 return
             text = (event.raw_text or "").strip()
             if not text:
@@ -1377,7 +1377,7 @@ class ZamenyBot:
         return d
 
     async def _send_group_reply(self, job: IncomingJob, text: str) -> Optional[int]:
-        """Отправляет ответ в тему 1234 реплаем на сообщение-заявку."""
+        """Отправляет ответ в тему замен реплаем на сообщение-заявку."""
         peer = await self.client.get_input_entity(self.chat_id)
         request = functions.messages.SendMessageRequest(
             peer=peer,
@@ -1650,8 +1650,14 @@ async def listen(args: argparse.Namespace) -> None:
         if not await client.is_user_authorized():
             raise SystemExit("Сессия не авторизована — сначала выполните вход через login_flow.py")
         me = await client.get_me()
-        chat_id = int(os.getenv("ZAMENY_CHAT_ID", "-1001234567890"))
-        topic_id = int(os.getenv("ZAMENY_TOPIC_ID", str(args.topic_id)))
+        raw_chat = (os.getenv("ZAMENY_CHAT_ID") or os.getenv("MULTIBOT_TARGET_CHAT_ID") or "").strip()
+        if not raw_chat:
+            raise SystemExit("Не задан ZAMENY_CHAT_ID/MULTIBOT_TARGET_CHAT_ID в .env")
+        chat_id = int(raw_chat)
+        raw_topic = (os.getenv("ZAMENY_TOPIC_ID") or str(args.topic_id or "") or os.getenv("MULTIBOT_TARGET_TOPIC_ID") or "").strip()
+        if not raw_topic:
+            raise SystemExit("Не задан ZAMENY_TOPIC_ID/MULTIBOT_TARGET_TOPIC_ID в .env")
+        topic_id = int(raw_topic)
         report_targets = parse_report_targets(os.getenv("REPORT_CHAT_ID", "me"))
         reply_text = os.getenv("ZAMENY_REPLY_TEXT", "Могу взять").strip() or "Могу взять"
         report_all = env_bool("ZAMENY_REPORT_ALL_OFFERS", False)
@@ -1876,7 +1882,7 @@ def main() -> None:
     g.add_argument("--benchmark", action="store_true", help="замерить скорость разбора/подбора на выгрузке")
     g.add_argument("--replay-file", nargs="?", const=str(ROOT / "data" / "topic_zameny_2m.json"),
                    help="прогнать выгрузку локально и показать примеры отчётов")
-    ap.add_argument("--topic-id", type=int, default=1234)
+    ap.add_argument("--topic-id", type=int, default=0)
     ap.add_argument("--listen-seconds", type=int, default=0, help="для теста: слушать N секунд и выйти")
     ap.add_argument("--no-catch-up", dest="catch_up", action="store_false", help="не догонять сообщения за последние 5 минут")
     ap.add_argument("--data", default=str(ROOT / "data" / "topic_zameny_2m.json"))
