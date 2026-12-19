@@ -1,0 +1,215 @@
+from __future__ import annotations
+
+import asyncio
+import html
+import json
+import logging
+from datetime import datetime
+from typing import Any, Optional
+
+from aiogram import Bot
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramRetryAfter,
+)
+from aiogram.types import LinkPreviewOptions
+
+import availability as av
+import delivery_rules as rules
+
+from .availability_service import (
+    UserFreeWindowsCache,
+    extract_offer_availability,
+    fits_user_availability,
+)
+from .config import Settings
+from .crypto import SecretBox
+from .db import Database
+
+log = logging.getLogger("multibot.notifier")
+
+POLL_INTERVAL_SEC = 2.0
+BATCH_SIZE = 20
+MAX_ATTEMPTS = 5
+NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
+
+
+def _render(body: str) -> str:
+    # Тексты заявок формируются как обычный текст; экранируем под parse_mode=HTML.
+    return html.escape(body, quote=False)
+
+
+async def _offer_fits_recipient(
+    db: Database,
+    notification: dict[str, Any],
+    free_cache: Optional[UserFreeWindowsCache],
+) -> Optional[str]:
+    """Возвращает причину пропуска, если заявка не подходит получателю, иначе None."""
+    if (notification.get("kind") or "offer") != "offer":
+        return None
+    user_id = int(notification["tg_user_id"])
+    if rules.is_always_notified_user(user_id):
+        # Ксении все заявки приходят в бот без фильтра доступности и режима
+        return None
+    user = await asyncio.to_thread(db.get_user, user_id)
+    if user is None:
+        return None
+    status = None
+    payload_raw = notification.get("payload")
+    if payload_raw:
+        try:
+            payload_data = json.loads(payload_raw)
+        except (TypeError, ValueError):
+            payload_data = None
+        if isinstance(payload_data, dict):
+            status = payload_data.get("status")
+    if user.notify_scope_value == "success" and status and status != "ok":
+        return f"только успешные замены (статус {status})"
+    offer_avail = extract_offer_availability(notification.get("payload"))
+    if offer_avail is None:
+        return None
+    free = None
+    free_error = None
+    if user.availability_mode_value == av.MODE_SCHEDULE and free_cache is not None:
+        free, free_error = await free_cache.get(user_id)
+    fits = await asyncio.to_thread(fits_user_availability, user, offer_avail, free)
+    if not fits:
+        mode_txt = "свои промежутки" if user.availability_mode_value == av.MODE_CUSTOM else "расписание Тетрики"
+        return f"не подходит по доступности ({mode_txt})"
+    if free_error:
+        log.warning(
+            "Уведомление %s: не удалось проверить расписание пользователя %s (%s) — отправляю без фильтра",
+            notification.get("id"), user_id, free_error,
+        )
+    return None
+
+
+async def deliver_notification(
+    bot: Bot,
+    db: Database,
+    notification: dict[str, Any],
+    *,
+    free_cache: Optional[UserFreeWindowsCache] = None,
+    now: Optional[datetime] = None,
+) -> str:
+    """Доставляет одно уведомление и обновляет его статус. Возвращает новый статус."""
+    nid = int(notification["id"])
+    user_id = int(notification["tg_user_id"])
+    attempts = int(notification.get("attempts") or 0)
+    if rules.in_quiet_hours(now):
+        # Глобальные тихие часы: не отправляем, уведомление остаётся pending до 08:00 МСК
+        log.info(
+            "Уведомление %s отложено до %s (тихие часы %s)",
+            nid,
+            rules.next_quiet_end(now).strftime("%d.%m %H:%M"),
+            rules.quiet_hours_text(),
+        )
+        return "pending"
+    try:
+        skip_reason = await _offer_fits_recipient(db, notification, free_cache)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001
+        log.exception("Ошибка проверки доступности уведомления %s", nid)
+        skip_reason = None
+    if skip_reason:
+        await asyncio.to_thread(db.mark_notification_filtered, nid, skip_reason)
+        log.info("Уведомление %s не отправлено: %s", nid, skip_reason)
+        return "filtered"
+    try:
+        await bot.send_message(
+            user_id,
+            _render(str(notification.get("body") or "")),
+            link_preview_options=NO_PREVIEW,
+        )
+    except TelegramRetryAfter as exc:
+        retry_after = max(1, int(getattr(exc, "retry_after", 5)))
+        keep = await asyncio.to_thread(
+            db.defer_notification,
+            nid,
+            f"TelegramRetryAfter: {exc}",
+            retry_after,
+            max_attempts=MAX_ATTEMPTS,
+        )
+        log.warning(
+            "Уведомление %s: Telegram просит подождать %s сек (остаётся pending=%s)",
+            nid, retry_after, keep,
+        )
+        return "pending" if keep else "failed"
+    except (TelegramForbiddenError, TelegramBadRequest) as exc:
+        await asyncio.to_thread(db.mark_notification_failed, nid, str(exc))
+        log.warning("Уведомление %s не доставлено пользователю %s: %s", nid, user_id, exc)
+        return "failed"
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        delay = min(300, 5 * (2 ** min(attempts, 6)))
+        keep = await asyncio.to_thread(
+            db.defer_notification,
+            nid,
+            f"{type(exc).__name__}: {exc}",
+            delay,
+            max_attempts=MAX_ATTEMPTS,
+        )
+        log.exception(
+            "Ошибка отправки уведомления %s пользователю %s (pending=%s)", nid, user_id, keep
+        )
+        return "pending" if keep else "failed"
+    else:
+        await asyncio.to_thread(db.mark_notification_sent, nid)
+        log.info("Уведомление %s отправлено пользователю %s", nid, user_id)
+        return "sent"
+
+
+async def notification_loop(
+    bot: Bot,
+    db: Database,
+    *,
+    box: Optional[SecretBox] = None,
+    settings: Optional[Settings] = None,
+) -> None:
+    """Фоновый диспетчер outbox-таблицы notifications."""
+    free_cache = (
+        UserFreeWindowsCache(db, box, settings)
+        if box is not None and settings is not None
+        else None
+    )
+    log.info(
+        "Диспетчер уведомлений запущен (интервал %.1f с, тихие часы %s)%s",
+        POLL_INTERVAL_SEC,
+        rules.quiet_hours_text(),
+        "" if free_cache is not None else " — без проверки расписания",
+    )
+    quiet_logged = False
+    while True:
+        try:
+            now = rules.to_msk()
+            if rules.in_quiet_hours(now):
+                if not quiet_logged:
+                    log.info(
+                        "Тихие часы %s: уведомления отложены до %s",
+                        rules.quiet_hours_text(),
+                        rules.next_quiet_end(now).strftime("%d.%m %H:%M"),
+                    )
+                    quiet_logged = True
+                until = rules.next_quiet_end(now)
+                sleep_sec = max(0.5, min(60.0, (until - now).total_seconds()))
+                await asyncio.sleep(sleep_sec)
+                continue
+            quiet_logged = False
+            pending = await asyncio.to_thread(db.pending_notifications, BATCH_SIZE)
+            if pending:
+                for item in pending:
+                    now = rules.to_msk()
+                    if rules.in_quiet_hours(now):
+                        break
+                    await deliver_notification(
+                        bot, db, item, free_cache=free_cache, now=now
+                    )
+                continue
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            log.exception("Ошибка в цикле уведомлений")
+        await asyncio.sleep(POLL_INTERVAL_SEC)
