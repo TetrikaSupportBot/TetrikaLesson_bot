@@ -69,6 +69,10 @@ def main_menu_kb(user: Optional[User]) -> InlineKeyboardMarkup:
         rows.append([btn("📚 Отслеживаемые предметы", "subjects_menu")])
         rows.append([btn("🕓 Когда искать замены", "avail_menu")])
         rows.append([btn("🔔 Что присылать", "notif_menu")])
+        if user is not None and not user.bot_enabled_value:
+            rows.append([btn("▶️ Включить бота", "bot_toggle")])
+        else:
+            rows.append([btn("⏸ Выключить бота", "bot_toggle")])
 
     if has_tg:
         rows.append([btn("🔐 Переподключить Telegram", "connect_tg")])
@@ -166,6 +170,11 @@ def status_kb(user: Optional[User]) -> InlineKeyboardMarkup:
     if user and (user.has_telegram or user.has_tetrika):
         rows.append([btn("📚 Отслеживаемые предметы", "subjects_menu")])
         rows.append([btn("🔔 Что присылать", "notif_menu")])
+    if user and user.has_telegram and user.has_tetrika:
+        if user.bot_enabled_value:
+            rows.append([btn("⏸ Выключить бота", "bot_toggle")])
+        else:
+            rows.append([btn("▶️ Включить бота", "bot_toggle")])
     if user and not user.has_telegram:
         rows.append([btn("🚀 Начать регистрацию", "flow_next")])
     elif user and not user.has_tetrika:
@@ -368,6 +377,13 @@ def status_text(user: Optional[User]) -> str:
     lines.append("")
     if user.has_telegram and user.has_tetrika:
         lines.append("🎉 Регистрация завершена.")
+        if user.bot_enabled_value:
+            lines.append("🤖 Бот: ✅ включён — мониторинг и автоответ работают.")
+        else:
+            lines.append(
+                "🤖 Бот: ⏸ выключен — мониторинг и автоответ остановлены, "
+                "уведомления не приходят."
+            )
     else:
         lines.append("Регистрация ещё не завершена — нажми кнопку ниже, чтобы продолжить.")
     tracked = user.tracked_subjects_list

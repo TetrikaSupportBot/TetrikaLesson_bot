@@ -362,6 +362,97 @@ assert row_digest is not None and "Отчёт о работе мультибот
 assert row_digest["dedupe_key"].startswith("admin_digest:")
 print("admin digest OK")
 
+# 7) главный переключатель «Включить/Выключить бота»
+from multibot.ui import main_menu_kb as _main_menu_kb  # noqa: E402
+
+assert db.get_user(NORMAL).bot_enabled_value is True
+assert db.get_user(KS).bot_enabled_value is True
+active_ids = {u.tg_user_id for u in db.active_monitor_users()}
+assert {KS, NORMAL} <= active_ids, active_ids
+
+# выключаем бота обычному пользователю
+db.set_bot_enabled(NORMAL, False)
+u_off = db.get_user(NORMAL)
+assert u_off.bot_enabled_value is False
+assert "Бот: ⏸ выключен" in status_text(u_off)
+off_buttons = [b.callback_data for row in _main_menu_kb(u_off).inline_keyboard for b in row]
+assert "bot_toggle" in off_buttons
+assert any(
+    "Включить бота" in (b.text or "") and b.callback_data == "bot_toggle"
+    for row in _main_menu_kb(u_off).inline_keyboard for b in row
+)
+assert {u.tg_user_id for u in db.active_monitor_users()} == {KS}
+assert NORMAL in {u.tg_user_id for u in db.eligible_monitor_users()}
+
+# выключенному боту не ставятся заявки и отчёты
+n_off = OutboxNotifier(db, user_id=NORMAL, admin_ids=(ADMIN,))
+assert n_off.enqueue_offer(decision(70900, "ok", {"Python": 1}, "OFFER DISABLED")) == 0
+assert db._conn.execute(
+    "SELECT 1 FROM notifications WHERE dedupe_key IN ('offer:70900:ok', 'report:70900:ok')"
+).fetchone() is None
+
+# pending-уведомления выключенного пользователя отменяются
+assert db.enqueue_notification(
+    NORMAL, "PENDING OFFER", kind="offer", dedupe_key="test:off:1"
+)
+assert db.enqueue_notification(
+    NORMAL, "PENDING HEARTBEAT", kind="heartbeat", dedupe_key="test:off:2"
+)
+assert db.enqueue_notification(
+    NORMAL, "PENDING ADMIN REPORT", kind="report", dedupe_key="test:off:3"
+)
+cancelled_n = db.cancel_pending_notifications(NORMAL)
+assert cancelled_n >= 2, cancelled_n
+rows_off = {
+    r["dedupe_key"]: r
+    for r in db._conn.execute(
+        "SELECT dedupe_key, status, error FROM notifications "
+        "WHERE tg_user_id=? AND dedupe_key LIKE 'test:off:%'",
+        (NORMAL,),
+    ).fetchall()
+}
+assert rows_off["test:off:1"]["status"] == "filtered"
+assert rows_off["test:off:2"]["status"] == "filtered"
+assert rows_off["test:off:3"]["status"] == "pending"  # отчёты админу/типа report не трогаем
+
+# доставка не отправит pending выключенному пользователю
+assert db.enqueue_notification(
+    NORMAL, "LATE OFFER", kind="offer", dedupe_key="test:off:late"
+)
+late_row = db._conn.execute(
+    "SELECT * FROM notifications WHERE tg_user_id=? AND dedupe_key='test:off:late'",
+    (NORMAL,),
+).fetchone()
+fb_off = FakeBot()
+assert asyncio.run(
+    deliver_notification(fb_off, db, dict(late_row), free_cache=None, now=DAYTIME)
+) == "filtered"
+assert not fb_off.sent
+late_row = db._conn.execute(
+    "SELECT * FROM notifications WHERE tg_user_id=? AND dedupe_key='test:off:late'",
+    (NORMAL,),
+).fetchone()
+assert "бот выключен" in (late_row["error"] or "")
+
+# сводка админу показывает выключенного пользователя
+digest_off = asyncio.run(manager.build_digest())
+assert "бот выключен пользователем" in digest_off
+assert "выключен пользователем: 1" in digest_off
+manager_stats = db.stats()
+assert manager_stats["bot_disabled"] == 1 and manager_stats["bot_enabled"] == 2
+
+# включаем обратно
+db.set_bot_enabled(NORMAL, True)
+u_on = db.get_user(NORMAL)
+assert u_on.bot_enabled_value is True
+assert "Бот: ✅ включён" in status_text(u_on)
+assert any(
+    "Выключить бота" in (b.text or "") and b.callback_data == "bot_toggle"
+    for row in _main_menu_kb(u_on).inline_keyboard for b in row
+)
+assert {u.tg_user_id for u in db.active_monitor_users()} == {KS, NORMAL}
+print("bot toggle OK")
+
 store.close()
 db.close()
 shutil.rmtree(tmp, ignore_errors=True)

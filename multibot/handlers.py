@@ -15,6 +15,7 @@ from .db import Database
 from .subjects_flow import router as subjects_router
 from .availability_flow import router as availability_router
 from .notify_flow import router as notify_router
+from .power_flow import router as power_router
 from .telegram_auth import check_target_chat, display_name, make_client
 from .tetrika import validate_tetrika
 from .tetrika_flow import begin_tetrika, router as tetrika_router
@@ -46,6 +47,7 @@ router.include_router(tetrika_router)
 router.include_router(subjects_router)
 router.include_router(availability_router)
 router.include_router(notify_router)
+router.include_router(power_router)
 
 
 def _e(value: object) -> str:
@@ -113,6 +115,7 @@ async def cmd_stats(message: Message, settings: Settings, db: Database) -> None:
         f"Свои промежутки доступности: {stats.get('availability_custom', 0)}\n"
         f"Уведомления «все сообщения»: {stats.get('notify_all', 0)}\n"
         f"Ежечасные отчёты включены: {stats.get('notify_heartbeat', 0)}\n"
+        f"Бот включён: {stats.get('bot_enabled', 0)}, выключен: {stats.get('bot_disabled', 0)}\n"
         f"Уведомления: отправлено {stats['notifications_sent']}, "
         f"в очереди {stats['notifications_pending']}, "
         f"отфильтровано по доступности {stats.get('notifications_filtered', 0)}, "

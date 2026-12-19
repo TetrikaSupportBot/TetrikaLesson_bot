@@ -330,6 +330,9 @@ class OutboxNotifier:
             subject_txt = ", ".join(offer_subjects) or None
 
             user = self.db.get_user(self.user_id)
+            if user is not None and not user.bot_enabled_value:
+                # Пользователь выключил бота: ни заявок ему, ни отчётов админам.
+                return 0
             always = rules.is_always_notified_user(self.user_id)
             user_got = False
             if user is not None:
@@ -379,6 +382,8 @@ class OutboxNotifier:
 
 
 def _auto_reply_value(user: User, config: WorkerConfig) -> bool:
+    if not user.bot_enabled_value:
+        return False
     if config.auto_reply_override is not None:
         return bool(config.auto_reply_override)
     return bool(user.auto_reply)
@@ -412,6 +417,10 @@ class _WorkerZamenyBot(ZamenyBot):
 
     async def process_job(self, job: IncomingJob) -> Any:
         self._refresh_settings()
+        current = await asyncio.to_thread(self.db.get_user, self.user_id)
+        if current is None or not current.bot_enabled_value:
+            # Пока шла обработка, пользователь выключил бота — ничего не отвечаем.
+            return None
         try:
             exists = await asyncio.to_thread(self.store.exists, job.message_id)
         except Exception:  # noqa: BLE001
@@ -490,6 +499,9 @@ class UserZamenyWorker:
         added = 0
         for target in (targets if targets is not None else self._report_targets()):
             try:
+                target_user = self.db.get_user(target)
+                if target_user is not None and not target_user.bot_enabled_value:
+                    continue
                 if self.db.enqueue_notification(
                     target, body, kind=kind, dedupe_key=dedupe_key
                 ):
@@ -636,7 +648,8 @@ class UserZamenyWorker:
             f"   заявок {bot.processed}, ответов {bot.replies_sent}, "
             f"ошибок {bot.reply_errors}; в работе {hours_up:.1f} ч; расписание: {schedule}\n"
             f"   уведомления: {'все сообщения' if user.notify_scope_value == 'all' else 'только успешные'}; "
-            f"ежечасный отчёт: {'вкл' if user.notify_heartbeat_enabled else 'выкл'}"
+            f"ежечасный отчёт: {'вкл' if user.notify_heartbeat_enabled else 'выкл'}; "
+            f"бот: {'вкл' if user.bot_enabled_value else 'выкл'}"
         )
 
     # -- loops -------------------------------------------------------------
@@ -676,7 +689,13 @@ class UserZamenyWorker:
                 if self.bot is None:
                     continue
                 user = await asyncio.to_thread(self.db.get_user, self.user_id)
-                if user is None or not user.notify_heartbeat_enabled:
+                if user is None or not user.bot_enabled_value:
+                    log.info(
+                        "Бот выключен пользователем %s — heartbeat пропускаю",
+                        self.user_id,
+                    )
+                    continue
+                if not user.notify_heartbeat_enabled:
                     log.info(
                         "Ежечасный отчёт для пользователя %s выключен — пропускаю",
                         self.user_id,
@@ -703,6 +722,9 @@ class UserZamenyWorker:
         if user is None or not user.has_telegram:
             log.info("Мониторинг замен: у пользователя %s нет Telegram-сессии", self.user_id)
             return False
+        if not user.bot_enabled_value:
+            log.info("Мониторинг замен: бот выключен пользователем %s", self.user_id)
+            return True
         session = self.box.decrypt(user.tg_session_enc or "")
         if not session:
             log.warning("Мониторинг замен: не удалось расшифровать сессию пользователя %s", self.user_id)
@@ -906,6 +928,13 @@ class ZamenyManager:
         delay = 5.0
         try:
             while not self._stop.is_set():
+                current = await asyncio.to_thread(self.db.get_user, user_id)
+                if current is not None and not current.bot_enabled_value:
+                    log.info(
+                        "Мониторинг замен: бот выключен пользователем %s — воркер не запускаю",
+                        user_id,
+                    )
+                    return
                 worker = UserZamenyWorker(
                     self.settings, self.db, self.box, user_id, self.free_cache, self.config
                 )
@@ -926,7 +955,9 @@ class ZamenyManager:
             self._workers.pop(user_id, None)
 
     async def _sync(self) -> None:
-        users = await asyncio.to_thread(self.db.eligible_monitor_users)
+        eligible = await asyncio.to_thread(self.db.eligible_monitor_users)
+        eligible_ids = {u.tg_user_id for u in eligible}
+        users = await asyncio.to_thread(self.db.active_monitor_users)
         by_id = {u.tg_user_id: u for u in users}
 
         cancelled: list[asyncio.Task] = []
@@ -938,7 +969,14 @@ class ZamenyManager:
                 cancelled.append(task)
                 self._tasks.pop(uid, None)
                 self._session_enc.pop(uid, None)
-                log.info("Мониторинг замен: остановлен воркер пользователя %s", uid)
+                if uid in eligible_ids and uid not in by_id:
+                    reason = "бот выключен пользователем"
+                else:
+                    reason = "аккаунты отключены или сессия изменилась"
+                log.info(
+                    "Мониторинг замен: остановлен воркер пользователя %s (%s)",
+                    uid, reason,
+                )
         if cancelled:
             await asyncio.gather(*cancelled, return_exceptions=True)
 
@@ -964,6 +1002,8 @@ class ZamenyManager:
             f"🕒 {now:%d.%m %Y %H:%M} МСК",
             "",
             f"• Пользователей с Telegram + Тетрикой: {len(users)}",
+            f"• Бот включён: {stats.get('bot_enabled', 0)}, "
+            f"выключен пользователем: {stats.get('bot_disabled', 0)}",
             f"• Активных воркеров сейчас: {active}",
             f"• Уведомления: отправлено {stats['notifications_sent']}, "
             f"в очереди {stats['notifications_pending']}, "
@@ -980,10 +1020,13 @@ class ZamenyManager:
                 lines.append(worker.status_summary())
             else:
                 name = user.tg_account_name or user.username or str(user.tg_user_id)
-                lines.append(
-                    f"• {name} · id {user.tg_user_id}: воркер ещё не запущен "
-                    "(подключение/перезапуск)"
-                )
+                if not user.bot_enabled_value:
+                    lines.append(f"• {name} · id {user.tg_user_id}: ⏸ бот выключен пользователем")
+                else:
+                    lines.append(
+                        f"• {name} · id {user.tg_user_id}: воркер ещё не запущен "
+                        "(подключение/перезапуск)"
+                    )
         return "\n".join(lines)
 
     async def _send_digest(self) -> None:

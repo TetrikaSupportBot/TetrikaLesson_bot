@@ -46,13 +46,21 @@ async def _offer_fits_recipient(
     free_cache: Optional[UserFreeWindowsCache],
 ) -> Optional[str]:
     """Возвращает причину пропуска, если заявка не подходит получателю, иначе None."""
-    if (notification.get("kind") or "offer") != "offer":
-        return None
+    kind = notification.get("kind") or "offer"
     user_id = int(notification["tg_user_id"])
+    user = None
+    if kind in {"offer", "heartbeat", "service"}:
+        user = await asyncio.to_thread(db.get_user, user_id)
+        if user is not None and not user.bot_enabled_value:
+            # Пользователь сам выключил бота: не шлём ни заявки, ни отчёты, ни служебные.
+            return "бот выключен пользователем"
+    if kind != "offer":
+        return None
     if rules.is_always_notified_user(user_id):
         # Ксении все заявки приходят в бот без фильтра доступности и режима
         return None
-    user = await asyncio.to_thread(db.get_user, user_id)
+    if user is None:
+        user = await asyncio.to_thread(db.get_user, user_id)
     if user is None:
         return None
     status = None

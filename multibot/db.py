@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS users (
     custom_availability TEXT,
     notify_scope TEXT NOT NULL DEFAULT 'success',
     notify_heartbeat INTEGER NOT NULL DEFAULT 1,
+    bot_enabled INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -100,6 +101,7 @@ class User:
     custom_availability: Optional[str] = None
     notify_scope: Optional[str] = None
     notify_heartbeat: Optional[int] = None
+    bot_enabled: Optional[int] = None
 
     @property
     def has_telegram(self) -> bool:
@@ -126,6 +128,11 @@ class User:
     @property
     def notify_heartbeat_enabled(self) -> bool:
         return bool(self.notify_heartbeat)
+
+    @property
+    def bot_enabled_value(self) -> bool:
+        """Главный переключатель пользователя: False — мониторинг и автоответ выключены."""
+        return True if self.bot_enabled is None else bool(self.bot_enabled)
 
     @property
     def availability_mode_value(self) -> str:
@@ -160,6 +167,7 @@ def _row_to_user(row: sqlite3.Row) -> User:
         custom_availability=row["custom_availability"] if "custom_availability" in keys else None,
         notify_scope=row["notify_scope"] if "notify_scope" in keys else None,
         notify_heartbeat=row["notify_heartbeat"] if "notify_heartbeat" in keys else None,
+        bot_enabled=row["bot_enabled"] if "bot_enabled" in keys else None,
     )
 
 
@@ -188,6 +196,7 @@ class Database:
             "custom_availability": "TEXT",
             "notify_scope": "TEXT NOT NULL DEFAULT 'success'",
             "notify_heartbeat": "INTEGER NOT NULL DEFAULT 1",
+            "bot_enabled": "INTEGER NOT NULL DEFAULT 1",
         }
         for name, sql_type in added.items():
             if name not in columns:
@@ -361,6 +370,15 @@ class Database:
             )
             self._conn.commit()
 
+    def set_bot_enabled(self, tg_user_id: int, enabled: bool) -> None:
+        """Главный выключатель бота для пользователя (мониторинг, автоответ, уведомления)."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE users SET bot_enabled = ?, updated_at = ? WHERE tg_user_id = ?",
+                (1 if enabled else 0, _now(), tg_user_id),
+            )
+            self._conn.commit()
+
     def set_availability_mode(self, tg_user_id: int, mode: str) -> None:
         clean = MODE_CUSTOM if (mode or "").strip().lower() == MODE_CUSTOM else MODE_SCHEDULE
         with self._lock:
@@ -473,6 +491,31 @@ class Database:
             )
             self._conn.commit()
 
+    def cancel_pending_notifications(
+        self,
+        tg_user_id: int,
+        *,
+        kinds: Iterable[str] = ("offer", "heartbeat", "service"),
+        reason: str = "бот выключен пользователем",
+    ) -> int:
+        """Помечает pending-уведомления пользователя отфильтрованными (например, при выключении бота)."""
+        kinds_list = [str(k) for k in kinds]
+        if not kinds_list:
+            return 0
+        placeholders = ",".join("?" for _ in kinds_list)
+        with self._lock:
+            cur = self._conn.execute(
+                f"""
+                UPDATE notifications
+                SET status = 'filtered', error = ?
+                WHERE tg_user_id = ? AND status = 'pending'
+                  AND kind IN ({placeholders})
+                """,
+                [reason[:500], int(tg_user_id), *kinds_list],
+            )
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
     def defer_notification(
         self,
         notification_id: int,
@@ -533,6 +576,17 @@ class Database:
             ).fetchall()
         return [_row_to_user(row) for row in rows]
 
+    def active_monitor_users(self) -> list[User]:
+        """Пользователи с подключёнными аккаунтами и включённым ботом."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM users "
+                "WHERE tg_session_enc IS NOT NULL AND tetrika_cookie_enc IS NOT NULL "
+                "AND COALESCE(bot_enabled, 1) = 1 "
+                "ORDER BY tg_user_id"
+            ).fetchall()
+        return [_row_to_user(row) for row in rows]
+
     def stats(self) -> dict[str, int]:
         with self._lock:
             row = self._conn.execute(
@@ -545,7 +599,9 @@ class Database:
                     SUM(CASE WHEN auto_reply = 1 THEN 1 ELSE 0 END) AS auto_reply,
                     SUM(CASE WHEN availability_mode = 'custom' THEN 1 ELSE 0 END) AS availability_custom,
                     SUM(CASE WHEN notify_scope = 'all' THEN 1 ELSE 0 END) AS notify_all,
-                    SUM(CASE WHEN notify_heartbeat = 1 THEN 1 ELSE 0 END) AS notify_heartbeat
+                    SUM(CASE WHEN notify_heartbeat = 1 THEN 1 ELSE 0 END) AS notify_heartbeat,
+                    SUM(CASE WHEN COALESCE(bot_enabled, 1) = 1 THEN 1 ELSE 0 END) AS bot_enabled,
+                    SUM(CASE WHEN COALESCE(bot_enabled, 1) = 0 THEN 1 ELSE 0 END) AS bot_disabled
                 FROM users
                 """
             ).fetchone()
@@ -562,6 +618,8 @@ class Database:
             "availability_custom": int(row["availability_custom"] or 0),
             "notify_all": int(row["notify_all"] or 0),
             "notify_heartbeat": int(row["notify_heartbeat"] or 0),
+            "bot_enabled": int(row["bot_enabled"] or 0),
+            "bot_disabled": int(row["bot_disabled"] or 0),
             "notifications_pending": notif.get("pending", 0),
             "notifications_sent": notif.get("sent", 0),
             "notifications_failed": notif.get("failed", 0),
