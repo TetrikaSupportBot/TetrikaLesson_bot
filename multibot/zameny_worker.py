@@ -1,4 +1,4 @@
-"""Мониторинг замен внутри мультибота (@hhtest9_bot).
+"""Мониторинг замен внутри мультибота (@TetrikaLesson_bot).
 
 Для каждого пользователя, который прошёл онбординг и подключил и Telegram,
 и Тетрику, мультибот поднимает персональный воркер:
@@ -542,7 +542,7 @@ class UserZamenyWorker:
             "• Учитываю запас ≥ 60 мин и бронирую взятые уроки\n"
             f"• Тихие часы: {rules.quiet_hours_text()} (ночью не пишу и не отвечаю)\n"
             f"• Отчёты по каждой заявке и heartbeat каждые "
-            f"{max(1, self.config.heartbeat_sec // 60)} мин — в @hhtest9_bot"
+            f"{max(1, self.config.heartbeat_sec // 60)} мин — в @TetrikaLesson_bot"
         )
 
     async def _heartbeat_text(self, bot: _WorkerZamenyBot) -> str:

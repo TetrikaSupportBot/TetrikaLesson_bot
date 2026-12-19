@@ -51,7 +51,7 @@ Telegram-бот, который подключает аккаунт препод
 
 ```mermaid
 flowchart LR
-    U["👤 Преподаватель"] -->|"/start, QR, SMS"| B["@hhtest9_bot<br/>aiogram 3"]
+    U["👤 Преподаватель"] -->|"/start, QR, SMS"| B["@TetrikaLesson_bot<br/>aiogram 3"]
     B --> DB[("SQLite<br/>пользователи · secrets · outbox<br/>audit_log")]
     B --> M["ZamenyManager"]
     M --> W["UserZamenyWorker<br/>на каждого пользователя"]
@@ -147,7 +147,7 @@ $env:PYTHONPATH='.'
 
 ## ⚙️ Как работает мониторинг замен
 
-1. Пользователь подключает Telegram и Тетрику через `@hhtest9_bot`.
+1. Пользователь подключает Telegram и Тетрику через `@TetrikaLesson_bot`.
 2. `ZamenyManager` раз в минуту проверяет список активных пользователей и поднимает для каждого
    персональный `UserZamenyWorker` на его зашифрованной сессии.
 3. Воркер слушает ветку замен в рабочем чате. Новые заявки проходят через парсер и матчер:
@@ -196,7 +196,7 @@ python -m compileall -q multibot tests
 
 ```text
 .
-├── multibot/                  # основной бот (@hhtest9_bot)
+├── multibot/                  # основной бот (@TetrikaLesson_bot)
 │   ├── main.py                # запуск бота, notifier и ZamenyManager
 │   ├── config.py              # настройки из .env
 │   ├── db.py                  # SQLite: пользователи, уведомления, аудит

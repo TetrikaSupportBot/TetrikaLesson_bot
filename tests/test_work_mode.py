@@ -126,6 +126,25 @@ async def test_work_reply_and_reservation(tmp: Path, msgs):
     store.close()
 
 
+async def test_multigroup_reply_names_group(tmp: Path, msgs):
+    """В заявке несколько групп — в ответе указана конкретная группа и время."""
+    sched = ScheduleCache(Path(ROOT / "data" / "calendar_nov_jan.json"), tmp / "no_cache.json")
+    client = FakeClient()
+    store = BotStore(tmp / "bot_multi.sqlite3")
+    bot = ZamenyBot(
+        client=client, schedule=sched, store=store,
+        chat_id=-1001234567890, topic_id=1234, report_target=700000002,
+        reply_text="Могу взять", report_all_offers=True, auto_reply=True,
+        now_provider=DAYTIME,
+    )
+    d = await bot.process_job(make_job(msgs[52700]))
+    assert d.status == "ok" and d.reply_sent, (d.status, d.reply_error)
+    req = client.group_requests[0]
+    print("MULTIGROUP REPLY:", req.message)
+    assert req.message.startswith("Могу взять: 19.12 13:00–14:00, Roblox Lua_384"), req.message
+    store.close()
+
+
 async def test_flex(tmp: Path, msgs):
     sched = ScheduleCache(Path(ROOT / "data" / "calendar_nov_jan.json"), tmp / "no_cache.json")
     client = FakeClient()
@@ -210,6 +229,7 @@ async def main():
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         await test_work_reply_and_reservation(tmp, msgs)
+        await test_multigroup_reply_names_group(tmp, msgs)
         await test_flex(tmp, msgs)
         await test_catchup_no_reply(tmp, msgs)
         await test_dry_run_mode(tmp, msgs)
