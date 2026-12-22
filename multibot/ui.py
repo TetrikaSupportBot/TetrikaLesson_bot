@@ -15,6 +15,13 @@ from availability import (
     format_custom_availability,
     parse_custom_availability,
 )
+from offer_kinds import (
+    FILTER_KINDS,
+    KIND_LABELS,
+    KIND_ONE_TIME,
+    KIND_PERMANENT,
+    format_kind_filter,
+)
 
 from .db import Database, User
 from .subjects import ALLOWED_SUBJECTS
@@ -68,6 +75,7 @@ def main_menu_kb(user: Optional[User]) -> InlineKeyboardMarkup:
         rows.append([btn("📊 Мой статус", "status")])
         rows.append([btn("📚 Отслеживаемые предметы", "subjects_menu")])
         rows.append([btn("🕓 Когда искать замены", "avail_menu")])
+        rows.append([btn("🎯 Типы замен", "kinds_menu")])
         rows.append([btn("🔔 Что присылать", "notif_menu")])
         if user is not None and not user.bot_enabled_value:
             rows.append([btn("▶️ Включить бота", "bot_toggle")])
@@ -270,6 +278,62 @@ def notify_kb(user: Optional[User]) -> InlineKeyboardMarkup:
         rows.append([btn("🕘 Ежечасный отчёт: включён", "notif_heartbeat:off")])
     else:
         rows.append([btn("🔕 Ежечасный отчёт: выключен", "notif_heartbeat:on")])
+    rows.append([btn("🎯 Типы замен", "kinds_menu")])
+    rows.append([btn("⬅️ В меню", "menu")])
+    return kb(*rows)
+
+
+# ---------------------------------------------------------------------------
+# Типы замен: разовые/постоянные и только с повышенной выплатой
+# ---------------------------------------------------------------------------
+
+
+def kinds_menu_text(user: Optional[User]) -> str:
+    kinds = set(user.offer_kinds_list) if user else set(FILTER_KINDS)
+    increased_only = user.offer_increased_only_value if user else False
+    lines = [
+        "🎯 <b>Типы замен</b>",
+        "",
+        "Выбери, какие заявки присылать в этот чат и на какие бот может отвечать в группе:",
+        "• <b>Разовые</b> — разовая и срочная замена, доп. урок, установочный и вводный уроки.",
+        "• <b>Постоянные</b> — постоянная замена и новая группа.",
+        "• <b>💰 Только с повышенной выплатой</b> — дополнительный фильтр: оставить "
+        "только заявки с пометкой «повышенная выплата» или «повышенная ставка».",
+        "",
+        "Сейчас: "
+        + (
+            "✅ " + e("разовые, постоянные") if kinds == set(FILTER_KINDS)
+            else ("✅ разовые" if KIND_ONE_TIME in kinds and KIND_PERMANENT not in kinds
+                  else ("✅ постоянные" if KIND_PERMANENT in kinds and KIND_ONE_TIME not in kinds
+                        else "⬜ типы выключены"))
+        )
+        + "; выплата: "
+        + ("💰 только повышенная" if increased_only else "любая"),
+        "",
+        "Если оба типа выключены, уведомления о заявках не приходят и автоответ в группу "
+        "не срабатывает. Настройка применяется к новым заявкам.",
+    ]
+    return "\n".join(lines)
+
+
+def kinds_kb(user: Optional[User]) -> InlineKeyboardMarkup:
+    chosen = set(user.offer_kinds_list) if user else set(FILTER_KINDS)
+    increased_only = user.offer_increased_only_value if user else False
+    rows: list[list[InlineKeyboardButton]] = []
+    type_buttons: list[InlineKeyboardButton] = []
+    for kind in FILTER_KINDS:
+        mark = "✅" if kind in chosen else "⬜"
+        type_buttons.append(btn(f"{mark} {KIND_LABELS[kind]}", f"kinds_toggle:{kind}"))
+    rows.append(type_buttons)
+    rate_mark = "✅" if increased_only else "⬜"
+    rows.append(
+        [
+            btn(
+                f"{rate_mark} 💰 Только с повышенной выплатой",
+                "kinds_rate:off" if increased_only else "kinds_rate:on",
+            )
+        ]
+    )
     rows.append([btn("⬅️ В меню", "menu")])
     return kb(*rows)
 
@@ -403,6 +467,10 @@ def status_text(user: Optional[User]) -> str:
     lines.append(
         "🔔 Уведомления: "
         + ("📢 все сообщения" if user.notify_scope_value == "all" else "✅ только успешные замены")
+    )
+    lines.append(
+        "🎯 Типы замен: "
+        + e(format_kind_filter(user.offer_kinds_list, user.offer_increased_only_value))
     )
     lines.append(
         "🕘 Ежечасный отчёт: "

@@ -31,6 +31,7 @@ from telethon import events
 
 import delivery_rules as rules
 from match_ksenia import ALLOWED_SUBJECTS
+from offer_kinds import decision_offer_kind_info, format_kind_filter
 from offer_parser import MSK
 
 from .availability_service import FreeByDay, UserFreeWindowsCache
@@ -322,6 +323,7 @@ class OutboxNotifier:
                 }
             )
             availability = MultibotNotifier._availability_from_decision(d)
+            offer_kinds, has_increased_rate = decision_offer_kind_info(d)
             payload_obj: dict[str, Any] = {
                 "message_id": d.message_id,
                 "status": d.status,
@@ -329,6 +331,11 @@ class OutboxNotifier:
             }
             if availability is not None:
                 payload_obj["availability"] = availability
+            if offer_kinds:
+                # Для повторной проверки типа/выплаты при доставке, если
+                # пользователь поменял фильтр, пока уведомление ждало очереди.
+                payload_obj["offer_kinds"] = offer_kinds
+                payload_obj["increased_rate"] = has_increased_rate
             payload = json.dumps(payload_obj, ensure_ascii=False)
             subject_txt = ", ".join(offer_subjects) or None
 
@@ -337,13 +344,16 @@ class OutboxNotifier:
                 # Пользователь выключил бота: ни заявок ему, ни отчётов админам.
                 return 0
             always = rules.is_always_notified_user(self.user_id)
+            excluded_kinds = getattr(d, "excluded_kinds", None) or {}
             user_got = False
             if user is not None:
                 should_user = False
                 if always:
                     # Ксения и другие получатели «всех заявок»: без фильтра
                     # по предметам и доступности, включая excluded/unparsed.
-                    should_user = True
+                    # Но если заявка отсеяна пользовательским фильтром типов
+                    # замен, не присылаем её даже такому получателю.
+                    should_user = not (d.status == "excluded" and bool(excluded_kinds))
                 elif d.status != "excluded" and offer_subjects:
                     tracked = set(user.tracked_subjects_list)
                     matched = any(s in tracked for s in offer_subjects)
@@ -417,6 +427,8 @@ class _WorkerZamenyBot(ZamenyBot):
         self.availability_mode = user.availability_mode_value
         self.custom_windows = user.custom_windows
         self.auto_reply = _auto_reply_value(user, self.worker_config)
+        self.allowed_kinds = set(user.offer_kinds_list)
+        self.increased_only = user.offer_increased_only_value
 
     async def process_job(self, job: IncomingJob) -> Any:
         self._refresh_settings()
@@ -541,6 +553,7 @@ class UserZamenyWorker:
             f"• Чат: {self.settings.target_chat_id}, тема {self.config.topic_id}\n"
             f"• {self._mode_text(bot)}\n"
             f"• Отвечаю в группе на подходящие заявки ({subjects_txt})\n"
+            f"• Типы замен: {format_kind_filter(bot.allowed_kinds, bot.increased_only)}\n"
             f"• Доступность: {self._availability_text(bot)}\n"
             "• Учитываю запас ≥ 60 мин и бронирую взятые уроки\n"
             f"• Тихие часы: {rules.quiet_hours_text()} (ночью не пишу и не отвечаю)\n"
@@ -603,6 +616,9 @@ class UserZamenyWorker:
             lines.append("• Предметы: все 10 направлений")
         else:
             lines.append("• Предметы: " + format_subject_filter(allowed_now))
+        lines.append(
+            f"• Типы замен: {format_kind_filter(bot.allowed_kinds, bot.increased_only)}"
+        )
         hours_up = (now - bot.started_at).total_seconds() / 3600
         lines.append(
             f"• Всего с запуска ({hours_up:.1f} ч): заявок {bot.processed}, "
@@ -647,7 +663,8 @@ class UserZamenyWorker:
         return (
             f"• {account} · id {self.user_id}\n"
             f"   режим: {'автоответ' if bot.auto_reply else 'dry-run'}; "
-            f"доступность: {self._availability_text(bot)}; предметы: {subjects_txt}\n"
+            f"доступность: {self._availability_text(bot)}; предметы: {subjects_txt}; "
+            f"типы замен: {format_kind_filter(user.offer_kinds_list, user.offer_increased_only_value)}\n"
             f"   заявок {bot.processed}, ответов {bot.replies_sent}, "
             f"ошибок {bot.reply_errors}; в работе {hours_up:.1f} ч; расписание: {schedule}\n"
             f"   уведомления: {'все сообщения' if user.notify_scope_value == 'all' else 'только успешные'}; "

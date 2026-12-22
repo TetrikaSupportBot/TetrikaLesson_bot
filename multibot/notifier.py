@@ -56,22 +56,28 @@ async def _offer_fits_recipient(
             return "бот выключен пользователем"
     if kind != "offer":
         return None
-    if rules.is_always_notified_user(user_id):
-        # Ксении все заявки приходят в бот без фильтра доступности и режима
-        return None
     if user is None:
         user = await asyncio.to_thread(db.get_user, user_id)
     if user is None:
         return None
-    status = None
+    payload_data: Any = None
     payload_raw = notification.get("payload")
     if payload_raw:
         try:
             payload_data = json.loads(payload_raw)
         except (TypeError, ValueError):
             payload_data = None
-        if isinstance(payload_data, dict):
-            status = payload_data.get("status")
+    if isinstance(payload_data, dict):
+        offer_kinds = payload_data.get("offer_kinds")
+        if isinstance(offer_kinds, list) and offer_kinds:
+            if not any(k in user.offer_kinds_list for k in offer_kinds):
+                return "не подходит по типу замены"
+            if user.offer_increased_only_value and not payload_data.get("increased_rate"):
+                return "нужна только повышенная выплата"
+    if rules.is_always_notified_user(user_id):
+        # Ксении все заявки приходят в бот без фильтра доступности и режима
+        return None
+    status = payload_data.get("status") if isinstance(payload_data, dict) else None
     if user.notify_scope_value == "success" and status and status != "ok":
         return f"только успешные замены (статус {status})"
     offer_avail = extract_offer_availability(notification.get("payload"))

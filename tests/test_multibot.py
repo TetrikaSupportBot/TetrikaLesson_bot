@@ -30,6 +30,8 @@ from multibot.subjects import (  # noqa: E402
 from multibot.ui import (  # noqa: E402
     availability_kb,
     availability_menu_text,
+    kinds_kb,
+    kinds_menu_text,
     main_menu_kb,
     status_text,
     subjects_kb,
@@ -78,12 +80,22 @@ db = Database(db_path)
 cols = [r[1] for r in db._conn.execute("PRAGMA table_info(users)")]
 assert "tracked_subjects" in cols, cols
 assert "availability_mode" in cols and "custom_availability" in cols, cols
+assert "offer_kinds" in cols and "offer_increased_only" in cols, cols
 tables = [r[0] for r in db._conn.execute("select name from sqlite_master where type='table'")]
 assert "notifications" in tables, tables
 
 u = db.upsert_user(111, "u1", "One")
 assert u.tracked_subjects is None and u.tracked_subjects_list == list(ALLOWED_SUBJECTS)
 assert u.availability_mode_value == "schedule" and u.custom_windows == {}
+assert u.offer_kinds_list == ["one_time", "permanent"]
+assert u.offer_increased_only_value is False
+db.set_offer_kinds(111, ["one_time", "bad"])
+db.set_offer_increased_only(111, True)
+u = db.get_user(111)
+assert u.offer_kinds_list == ["one_time"], u.offer_kinds_list
+assert u.offer_increased_only_value is True
+db.set_offer_kinds(111, ["one_time", "permanent"])
+db.set_offer_increased_only(111, False)
 db.set_tracked_subjects(111, ["Scratch", "Блоксели", "bad"])
 u = db.get_user(111)
 assert u.tracked_subjects_list == [
@@ -363,7 +375,92 @@ a_sched = availability_kb(u201)
 ascb = [b.callback_data for row in a_sched.inline_keyboard for b in row]
 assert "avail_mode:schedule" in ascb and "avail_edit" in ascb and "avail_clear" not in ascb, ascb
 assert "по свободным часам" in availability_menu_text(u201)
+
+# типы замен: клавиатура, тексты, статус, кнопка в меню и в «Что присылать»
+assert "kinds_menu" in menu_cb
+kcb = [b.callback_data for row in kinds_kb(u201).inline_keyboard for b in row]
+assert "kinds_toggle:one_time" in kcb and "kinds_toggle:permanent" in kcb
+assert "kinds_rate:on" in kcb and all(len(c.encode()) <= 64 for c in kcb), kcb
+assert "Разовые" in kinds_menu_text(u201) and "Постоянные" in kinds_menu_text(u201)
+assert "Типы замен" in status_text(u201)
+db.set_offer_kinds(201, ["permanent"])
+u201_perm = db.get_user(201)
+kcb_perm = [b.callback_data for row in kinds_kb(u201_perm).inline_keyboard for b in row]
+assert "kinds_toggle:one_time" in kcb_perm and "kinds_toggle:permanent" in kcb_perm
+perm_txt = kinds_menu_text(u201_perm)
+assert "✅ постоянные" in perm_txt, perm_txt
+assert "только постоянные" in status_text(u201_perm), status_text(u201_perm)
+db.set_offer_increased_only(201, True)
+u201_inc = db.get_user(201)
+inc_cb = [b.callback_data for row in kinds_kb(u201_inc).inline_keyboard for b in row]
+assert "kinds_rate:off" in inc_cb and "только повышенная" in kinds_menu_text(u201_inc)
+assert "только с повышенной выплатой" in status_text(u201_inc)
+db.set_offer_kinds(201, ["one_time", "permanent"])
+db.set_offer_increased_only(201, False)
+u201 = db.get_user(201)
 print("ui OK")
+
+# 4b) kinds flow: переключатели типов и повышенной выплаты + аудит
+from multibot.kinds_flow import (  # noqa: E402
+    cb_kinds_rate,
+    cb_kinds_toggle,
+    router as kinds_router,
+)
+
+
+class FakeCbMessage:
+    def __init__(self):
+        self.edits = []
+        self.answers = []
+
+    async def edit_text(self, text, **kw):
+        self.edits.append((text, kw))
+
+    async def answer(self, text, **kw):
+        self.answers.append((text, kw))
+
+
+class FakeCallback:
+    def __init__(self, data):
+        self.data = data
+        self.from_user = SimpleNamespace(id=302, username="u302", first_name="U")
+        self.message = FakeCbMessage()
+        self.answers = []
+
+    async def answer(self, text=None, **kw):
+        self.answers.append((text, kw))
+
+
+cb_perm = FakeCallback("kinds_toggle:permanent")
+asyncio.run(cb_kinds_toggle(cb_perm, db))
+u302 = db.get_user(302)
+assert u302.offer_kinds_list == ["one_time"], u302.offer_kinds_list
+assert cb_perm.message.edits and "✅ разовые" in cb_perm.message.edits[-1][0]
+assert "Постоянные: выключены" in (cb_perm.answers[-1][0] or "")
+audit = db._conn.execute(
+    "SELECT action, details FROM audit_log WHERE tg_user_id=302 ORDER BY id DESC LIMIT 1"
+).fetchone()
+assert audit["action"] == "offer_kinds_updated" and audit["details"] == "one_time", dict(audit)
+
+cb_rate = FakeCallback("kinds_rate:on")
+asyncio.run(cb_kinds_rate(cb_rate, db))
+u302 = db.get_user(302)
+assert u302.offer_increased_only_value is True
+assert "только повышенная" in cb_rate.message.edits[-1][0]
+audit = db._conn.execute(
+    "SELECT action, details FROM audit_log WHERE tg_user_id=302 ORDER BY id DESC LIMIT 1"
+).fetchone()
+assert audit["action"] == "offer_increased_only_updated" and audit["details"] == "on", dict(audit)
+
+cb_rate_off = FakeCallback("kinds_rate:off")
+asyncio.run(cb_kinds_rate(cb_rate_off, db))
+cb_back = FakeCallback("kinds_toggle:permanent")
+asyncio.run(cb_kinds_toggle(cb_back, db))
+u302 = db.get_user(302)
+assert u302.offer_kinds_list == ["one_time", "permanent"]
+assert u302.offer_increased_only_value is False
+assert len(kinds_router.observers["callback_query"].handlers) == 3
+print("kinds flow OK")
 
 # 5) availability flow: message handler parses text and saves custom windows
 from multibot.availability_flow import (  # noqa: E402

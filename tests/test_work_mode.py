@@ -18,6 +18,13 @@ sys.path.insert(0, str(ROOT))
 os.environ.setdefault("MULTIBOT_TARGET_TOPIC_ID", "1234")
 
 from offer_parser import MSK  # noqa: E402
+from availability import CustomFreeDays  # noqa: E402
+from offer_kinds import (  # noqa: E402
+    KIND_ONE_TIME,
+    KIND_PERMANENT,
+    format_kind_filter,
+    offer_matches_filter,
+)
 from zameny_bot import (  # noqa: E402
     BotStore,
     IncomingJob,
@@ -227,6 +234,99 @@ def test_migration(tmp: Path):
     print("MIGRATION OK:", sorted(cols))
 
 
+async def test_offer_kind_filter(tmp: Path, msgs):
+    # helper-фильтр: разовые/постоянные/повышенная выплата
+    assert offer_matches_filter("разовая", False, None, False) is True
+    assert offer_matches_filter("постоянная", False, {KIND_ONE_TIME}, False) is False
+    assert offer_matches_filter("замена", True, {KIND_ONE_TIME}, True) is True
+    assert offer_matches_filter("разовая", False, {KIND_ONE_TIME}, True) is False
+    assert format_kind_filter({KIND_ONE_TIME}, False) == "только разовые"
+    assert format_kind_filter(set(), False) == "типы выключены"
+    assert "только с повышенной выплатой" in format_kind_filter(
+        {KIND_ONE_TIME, KIND_PERMANENT}, True
+    )
+
+    free_all = CustomFreeDays({wd: [(0, 1440)] for wd in range(1, 8)})
+
+    def ev(mid, **kw):
+        m = msgs[mid]
+        return evaluate_message(
+            text=m["text"],
+            posted_at=datetime.fromisoformat(m["date"]).astimezone(MSK),
+            message_id=mid,
+            sender_id=m.get("sender_id"),
+            reply_to=None,
+            free_by_day=free_all,
+            this_chat_id=-1001234567890,
+            topic_id=1234,
+            **kw,
+        )
+
+    # 52736 — «Ищем преподавателей на разовые замены» (без повышенной выплаты)
+    d_perm_only = ev(52736, allowed_kinds={KIND_PERMANENT})
+    assert d_perm_only.status == "excluded", (d_perm_only.status, d_perm_only.report_text)
+    assert d_perm_only.excluded_kinds and "тип выключен" in d_perm_only.report_text
+    assert "ВНЕ ФИЛЬТРА" in d_perm_only.report_text
+
+    d_inc_out = ev(52736, allowed_kinds={KIND_ONE_TIME}, increased_only=True)
+    assert d_inc_out.status == "excluded", (d_inc_out.status, d_inc_out.report_text)
+    assert "без повыш. выплаты" in d_inc_out.report_text
+    assert "только с повышенной выплатой" in d_inc_out.report_text
+
+    d_default = ev(52736)
+    assert d_default.status == "ok", d_default.report_text
+
+    # 52717 — «Ищем постоянную замену»
+    d_one_only = ev(52717, allowed_kinds={KIND_ONE_TIME})
+    assert d_one_only.status == "excluded" and "постоянная" in d_one_only.report_text
+
+    # 52622 — срочная замена с повышенной ставкой
+    d_inc_ok = ev(52622, allowed_kinds={KIND_ONE_TIME}, increased_only=True)
+    assert d_inc_ok.status == "ok", d_inc_ok.report_text
+    assert "повышенная выплата" in d_inc_ok.report_text
+
+    # все типы выключены — заявка вне фильтра
+    d_none = ev(52736, allowed_kinds=set())
+    assert d_none.status == "excluded" and "типы выключены" in d_none.report_text
+
+    # 51777 — смешанное сообщение: при «только постоянные» остаётся лишь постоянный слот
+    d_mixed = ev(51777, allowed_kinds={KIND_PERMANENT})
+    assert d_mixed.status == "ok", d_mixed.report_text
+    kept_kinds = [s.kind for u in d_mixed.units for s in u.slots]
+    assert kept_kinds and all(k == "постоянная" for k in kept_kinds), kept_kinds
+    assert any("разовая" in k for k in d_mixed.excluded_kinds), d_mixed.excluded_kinds
+
+    # автоответ: с фильтром «только постоянные» на срочную замену не отвечаем
+    sched = ScheduleCache(Path(ROOT / "data" / "calendar_nov_jan.json"), tmp / "no_cache.json")
+    client = FakeClient()
+    store = BotStore(tmp / "bot_kinds_no.sqlite3")
+    bot = ZamenyBot(
+        client=client, schedule=sched, store=store,
+        chat_id=-1001234567890, topic_id=1234, report_target=700000002,
+        reply_text="Могу взять", report_all_offers=True, auto_reply=True,
+        allowed_kinds={KIND_PERMANENT}, now_provider=DAYTIME,
+    )
+    d_no = await bot.process_job(make_job(msgs[52622]))
+    assert d_no.status == "excluded" and not d_no.reply_sent, d_no.report_text
+    assert not client.group_requests
+    store.close()
+
+    # автоответ: «только разовые + повышенная выплата» — отвечает на 52622
+    client2 = FakeClient()
+    store2 = BotStore(tmp / "bot_kinds_yes.sqlite3")
+    bot2 = ZamenyBot(
+        client=client2, schedule=sched, store=store2,
+        chat_id=-1001234567890, topic_id=1234, report_target=700000002,
+        reply_text="Могу взять", report_all_offers=True, auto_reply=True,
+        allowed_kinds={KIND_ONE_TIME}, increased_only=True, now_provider=DAYTIME,
+    )
+    d_yes = await bot2.process_job(make_job(msgs[52622]))
+    assert d_yes.status == "ok" and d_yes.reply_sent, d_yes.report_text
+    assert len(client2.group_requests) == 1
+    store2.close()
+    print("offer kind filter OK")
+
+
 async def main():
     msgs = load_messages()
     with tempfile.TemporaryDirectory() as td:
@@ -236,6 +336,7 @@ async def main():
         await test_flex(tmp, msgs)
         await test_catchup_no_reply(tmp, msgs)
         await test_dry_run_mode(tmp, msgs)
+        await test_offer_kind_filter(tmp, msgs)
         test_migration(tmp)
     print("ALL TESTS PASSED")
 

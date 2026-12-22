@@ -15,6 +15,7 @@ from .db import Database
 from .subjects_flow import router as subjects_router
 from .availability_flow import router as availability_router
 from .notify_flow import router as notify_router
+from .kinds_flow import router as kinds_router
 from .power_flow import router as power_router
 from .telegram_auth import check_target_chat, display_name, make_client
 from .tetrika import validate_tetrika
@@ -47,6 +48,7 @@ router.include_router(tetrika_router)
 router.include_router(subjects_router)
 router.include_router(availability_router)
 router.include_router(notify_router)
+router.include_router(kinds_router)
 router.include_router(power_router)
 
 

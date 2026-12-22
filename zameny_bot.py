@@ -72,6 +72,13 @@ from offer_parser import (
     is_offer_message,
     parse_message,
 )
+from offer_kinds import (
+    FILTER_KINDS,
+    decision_offer_kind_info,
+    format_kind_filter,
+    normalize_offer_kinds,
+    offer_kind_exclusion_reason,
+)
 from schedule_report import fetch_calendar, load_cookie, merge, subtract
 
 ROOT = Path(__file__).resolve().parent
@@ -312,7 +319,10 @@ class OfferDecision:
     flex: list[FlexResult] = field(default_factory=list)
     subjects: Counter = field(default_factory=Counter)
     excluded_subjects: Counter = field(default_factory=Counter)
+    excluded_kinds: Counter = field(default_factory=Counter)
     allowed_subjects: tuple[str, ...] = ()
+    allowed_kinds: tuple[str, ...] = ()
+    increased_only: bool = False
     incomplete: list[dict] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     draft_reply: Optional[str] = None
@@ -492,12 +502,18 @@ def evaluate_message(
     topic_id: int = 0,
     check_offer: bool = True,
     allowed_subjects: Optional[Iterable[str]] = None,
+    allowed_kinds: Optional[Iterable[str]] = None,
+    increased_only: bool = False,
 ) -> OfferDecision:
     """Разбирает сообщение и принимает решение. Ничего никуда не отправляет.
 
     allowed_subjects — выбранные педагогом предметы (если не задано — все 10
     канонических). Заявки по остальным предметам получают статус excluded и
     не обрабатываются по времени.
+
+    allowed_kinds — выбранные группы типов замен (one_time / permanent; если
+    не задано — обе), increased_only — брать только с повышенной выплатой.
+    Не подходящие под фильтр слоты получают статус excluded.
     """
     d = OfferDecision(message_id=message_id, posted_at=posted_at, status="ignored")
 
@@ -510,6 +526,13 @@ def evaluate_message(
         allowed = normalize_subject_set(allowed_subjects)
     allowed &= set(ALLOWED_SUBJECTS)
     d.allowed_subjects = tuple(s for s in ALLOWED_SUBJECTS if s in allowed)
+    selected_kinds = (
+        list(FILTER_KINDS)
+        if allowed_kinds is None
+        else normalize_offer_kinds(allowed_kinds)
+    )
+    d.allowed_kinds = tuple(selected_kinds)
+    d.increased_only = bool(increased_only)
 
     t0 = time.perf_counter()
     res = parse_message(text, posted_at, message_id=message_id, sender_id=sender_id)
@@ -525,16 +548,28 @@ def evaluate_message(
 
     allowed_slots = []
     for s in res.slots:
-        if s.subject in allowed:
-            allowed_slots.append(s)
-        else:
+        if s.subject not in allowed:
             d.excluded_subjects[s.subject or "без предмета"] += 1
+            continue
+        reason = offer_kind_exclusion_reason(
+            s.kind, s.increased_rate, selected_kinds, increased_only
+        )
+        if reason is not None:
+            d.excluded_kinds[reason] += 1
+            continue
+        allowed_slots.append(s)
     allowed_flex = []
     for f in res.flexible:
-        if f.get("subject") in allowed:
-            allowed_flex.append(f)
-        else:
+        if f.get("subject") not in allowed:
             d.excluded_subjects[f.get("subject") or "без предмета"] += 1
+            continue
+        reason = offer_kind_exclusion_reason(
+            f.get("kind"), bool(f.get("increased_rate")), selected_kinds, increased_only
+        )
+        if reason is not None:
+            d.excluded_kinds[reason] += 1
+            continue
+        allowed_flex.append(f)
     d.allowed_slots = len(allowed_slots)
     d.allowed_flex = len(allowed_flex)
 
@@ -549,13 +584,17 @@ def evaluate_message(
         d.status = "ok"
         d.draft_reply = reply_text
     elif allowed_slots or allowed_flex or d.incomplete:
-        if not res.slots and not res.flexible and not d.excluded_subjects:
+        if (
+            not res.slots
+            and not res.flexible
+            and not (d.excluded_subjects or d.excluded_kinds)
+        ):
             d.status = "unparsed"
         elif not allowed_slots and not allowed_flex:
             d.status = "excluded"
         else:
             d.status = "rejected"
-    elif d.excluded_subjects:
+    elif d.excluded_subjects or d.excluded_kinds:
         d.status = "excluded"
     else:
         d.status = "unparsed"
@@ -624,8 +663,9 @@ def render_report(d: OfferDecision, original_text: str, *, this_chat_id: int, to
             parts = " + ".join(fmt_slot(s) for s in ordered)
             primary = next((s for s in ordered if s.role in MAIN_ROLES), ordered[0])
             win_txt = f"{u.window[0]:%H:%M}-{u.window[1]:%H:%M}" if u.window else "?"
+            rate_txt = "; 💰 повышенная выплата" if primary.increased_rate else ""
             lines.append(
-                f"🎯 {parts} | {primary.group_label} | {primary.kind or 'заявка'}\n"
+                f"🎯 {parts} | {primary.group_label} | {primary.kind or 'заявка'}{rate_txt}\n"
                 f"   окно Ксении: {win_txt}; запас до начала: {u.lead_min:.0f} мин"
             )
         for f in d.ok_flex:
@@ -679,6 +719,12 @@ def render_report(d: OfferDecision, original_text: str, *, this_chat_id: int, to
             else "все предметы выключены"
         )
         lines.append(f"📚 Предметы: {parts or subjects_txt} (фильтр: {filter_txt})")
+        if d.excluded_kinds:
+            kind_parts = ", ".join(f"{k} ×{v}" for k, v in d.excluded_kinds.most_common())
+            lines.append(
+                f"🎯 Типы: {kind_parts} "
+                f"(фильтр: {format_kind_filter(d.allowed_kinds, d.increased_only)})"
+            )
         lines.append(timing)
     elif d.status == "unparsed":
         lines.append(f"⚠️ ЗАЯВКА {head} — НЕ РАЗОБРАНА")
@@ -1049,6 +1095,8 @@ class MultibotNotifier:
             return 0
         always_ids = always_notify_user_ids()
         availability_payload = self._availability_from_decision(d)
+        offer_kinds, has_increased_rate = decision_offer_kind_info(d)
+        excluded_kinds = getattr(d, "excluded_kinds", None) or {}
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         dedupe_key = f"offer:{d.message_id}:{d.status}"
         inserted = 0
@@ -1067,6 +1115,10 @@ class MultibotNotifier:
                     # без отсева по предметам и доступности.
                     always = user_id in always_ids
                     if always:
+                        # Заявка, полностью отсеянная фильтром типов замен,
+                        # не уходит даже получателю «всех заявок».
+                        if d.status == "excluded" and excluded_kinds:
+                            continue
                         matched = list(offer_subjects)
                     else:
                         if d.status == "excluded":
@@ -1092,6 +1144,9 @@ class MultibotNotifier:
                     }
                     if availability_payload is not None:
                         body["availability"] = availability_payload
+                    if offer_kinds:
+                        body["offer_kinds"] = offer_kinds
+                        body["increased_rate"] = has_increased_rate
                     payload = json.dumps(body, ensure_ascii=False)
                     cur = conn.execute(
                         """
@@ -1139,12 +1194,20 @@ class ZamenyBot:
         availability_mode: str = MODE_SCHEDULE,
         custom_windows: Optional[dict[int, list[tuple[int, int]]]] = None,
         subject_provider: Optional[Callable[[], Optional[set[str]]]] = None,
+        allowed_kinds: Optional[Iterable[str]] = None,
+        increased_only: bool = False,
         now_provider: Optional[Callable[[], datetime]] = None,
     ) -> None:
         self.client = client
         self.schedule = schedule
         self.store = store
         self.subject_provider = subject_provider
+        self.allowed_kinds: set[str] = (
+            set(normalize_offer_kinds(allowed_kinds))
+            if allowed_kinds is not None
+            else set(FILTER_KINDS)
+        )
+        self.increased_only = bool(increased_only)
         self.now_provider: Callable[[], datetime] = now_provider or (lambda: datetime.now(MSK))
         self.chat_id = chat_id
         self.topic_id = topic_id
@@ -1274,6 +1337,8 @@ class ZamenyBot:
             this_chat_id=self.chat_id,
             topic_id=self.topic_id,
             allowed_subjects=self.allowed_subjects_now(),
+            allowed_kinds=self.allowed_kinds,
+            increased_only=self.increased_only,
         )
         d.auto_reply = self.auto_reply
 
@@ -1475,6 +1540,9 @@ class ZamenyBot:
             lines.append(
                 "• Предметы: " + format_subject_filter(allowed_now)
             )
+        lines.append(
+            "• Типы замен: " + format_kind_filter(self.allowed_kinds, self.increased_only)
+        )
         hours_up = (now - self.started_at).total_seconds() / 3600
         lines.append(
             f"• Всего с запуска ({hours_up:.1f} ч): заявок {self.processed}, "

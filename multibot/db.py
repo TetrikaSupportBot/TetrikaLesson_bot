@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 from availability import MODE_CUSTOM, MODE_SCHEDULE, parse_custom_availability
+from offer_kinds import dump_offer_kinds, parse_offer_kinds
 
 from .subjects import dump_tracked_subjects, parse_tracked_subjects, normalize_subjects
 
@@ -36,6 +37,8 @@ CREATE TABLE IF NOT EXISTS users (
     custom_availability TEXT,
     notify_scope TEXT NOT NULL DEFAULT 'success',
     notify_heartbeat INTEGER NOT NULL DEFAULT 1,
+    offer_kinds TEXT,
+    offer_increased_only INTEGER NOT NULL DEFAULT 0,
     bot_enabled INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -101,6 +104,8 @@ class User:
     custom_availability: Optional[str] = None
     notify_scope: Optional[str] = None
     notify_heartbeat: Optional[int] = None
+    offer_kinds: Optional[str] = None
+    offer_increased_only: Optional[int] = None
     bot_enabled: Optional[int] = None
 
     @property
@@ -128,6 +133,16 @@ class User:
     @property
     def notify_heartbeat_enabled(self) -> bool:
         return bool(self.notify_heartbeat)
+
+    @property
+    def offer_kinds_list(self) -> list[str]:
+        """Выбранные типы замен: NULL/битый JSON — включены оба типа."""
+        return parse_offer_kinds(self.offer_kinds)
+
+    @property
+    def offer_increased_only_value(self) -> bool:
+        """Оставлять только заявки с повышенной выплатой."""
+        return bool(self.offer_increased_only)
 
     @property
     def bot_enabled_value(self) -> bool:
@@ -167,6 +182,10 @@ def _row_to_user(row: sqlite3.Row) -> User:
         custom_availability=row["custom_availability"] if "custom_availability" in keys else None,
         notify_scope=row["notify_scope"] if "notify_scope" in keys else None,
         notify_heartbeat=row["notify_heartbeat"] if "notify_heartbeat" in keys else None,
+        offer_kinds=row["offer_kinds"] if "offer_kinds" in keys else None,
+        offer_increased_only=(
+            row["offer_increased_only"] if "offer_increased_only" in keys else None
+        ),
         bot_enabled=row["bot_enabled"] if "bot_enabled" in keys else None,
     )
 
@@ -196,6 +215,8 @@ class Database:
             "custom_availability": "TEXT",
             "notify_scope": "TEXT NOT NULL DEFAULT 'success'",
             "notify_heartbeat": "INTEGER NOT NULL DEFAULT 1",
+            "offer_kinds": "TEXT",
+            "offer_increased_only": "INTEGER NOT NULL DEFAULT 0",
             "bot_enabled": "INTEGER NOT NULL DEFAULT 1",
         }
         for name, sql_type in added.items():
@@ -366,6 +387,24 @@ class Database:
         with self._lock:
             self._conn.execute(
                 "UPDATE users SET notify_heartbeat = ?, updated_at = ? WHERE tg_user_id = ?",
+                (1 if enabled else 0, _now(), tg_user_id),
+            )
+            self._conn.commit()
+
+    def set_offer_kinds(self, tg_user_id: int, kinds: Iterable[Any]) -> None:
+        """Сохраняет выбранные группы типов замен (one_time / permanent)."""
+        raw = dump_offer_kinds(kinds)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE users SET offer_kinds = ?, updated_at = ? WHERE tg_user_id = ?",
+                (raw, _now(), tg_user_id),
+            )
+            self._conn.commit()
+
+    def set_offer_increased_only(self, tg_user_id: int, enabled: bool) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE users SET offer_increased_only = ?, updated_at = ? WHERE tg_user_id = ?",
                 (1 if enabled else 0, _now(), tg_user_id),
             )
             self._conn.commit()

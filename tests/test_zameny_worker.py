@@ -134,6 +134,19 @@ assert db._conn.execute(
     (NORMAL,),
 ).fetchone() is None
 
+# excluded по фильтру типов не уходит даже получателю «всех заявок»
+d_excl_kind = decision(70009, "excluded", {"Python": 1}, "REPORT EXCL KIND")
+d_excl_kind.excluded_kinds = {"постоянная (тип выключен)": 1}
+assert n_ks.enqueue_offer(d_excl_kind) == 1  # только отчёт админу
+assert db._conn.execute(
+    "SELECT 1 FROM notifications WHERE tg_user_id=? AND dedupe_key='offer:70009:excluded'",
+    (KS,),
+).fetchone() is None
+assert db._conn.execute(
+    "SELECT 1 FROM notifications WHERE tg_user_id=? AND dedupe_key='report:70009:excluded'",
+    (ADMIN,),
+).fetchone() is not None
+
 # доставка: Ксении excluded уходит даже с пустым календарём; report — без фильтра
 class FakeBot:
     def __init__(self):
@@ -154,6 +167,40 @@ db.set_notify_scope(NORMAL, "success")
 assert asyncio.run(deliver_notification(fb_rej, db, dict(row_norm), free_cache=None, now=DAYTIME)) == "filtered"
 assert not fb_rej.sent
 db.set_notify_scope(NORMAL, "all")
+
+# доставка: актуальный фильтр типов/выплаты проверяется и перед отправкой
+db.enqueue_notification(
+    NORMAL,
+    "TYPE FILTER OFFER",
+    kind="offer",
+    payload=json.dumps({
+        "status": "ok",
+        "subjects": ["Python"],
+        "offer_kinds": ["permanent"],
+        "increased_rate": False,
+    }),
+    dedupe_key="test:type:filter",
+)
+row_tf = dict(db._conn.execute(
+    "SELECT * FROM notifications WHERE tg_user_id=? AND dedupe_key='test:type:filter'",
+    (NORMAL,),
+).fetchone())
+db.set_offer_kinds(NORMAL, ["one_time"])
+assert asyncio.run(deliver_notification(fb_rej, db, row_tf, free_cache=None, now=DAYTIME)) == "filtered"
+assert not fb_rej.sent
+db._conn.execute("UPDATE notifications SET status='pending' WHERE id=?", (row_tf["id"],))
+db._conn.commit()
+row_tf["status"] = "pending"
+db.set_offer_kinds(NORMAL, ["one_time", "permanent"])
+db.set_offer_increased_only(NORMAL, True)
+assert asyncio.run(deliver_notification(fb_rej, db, row_tf, free_cache=None, now=DAYTIME)) == "filtered"
+assert not fb_rej.sent
+db._conn.execute("UPDATE notifications SET status='pending' WHERE id=?", (row_tf["id"],))
+db._conn.commit()
+row_tf["status"] = "pending"
+db.set_offer_increased_only(NORMAL, False)
+assert asyncio.run(deliver_notification(fb_rej, db, row_tf, free_cache=None, now=DAYTIME)) == "sent"
+assert fb_rej.sent and fb_rej.sent[-1][0] == NORMAL
 print("outbox OK")
 
 
@@ -305,6 +352,44 @@ for row in night_rows:
     assert asyncio.run(deliver_notification(fb2, db, dict(row), free_cache=None, now=DAYTIME)) == "sent"
 assert {t for t, _ in fb2.sent} == {KS, ADMIN}
 print("worker bot OK")
+
+# 4b) фильтр типов из БД: и автоответ, и уведомления; меняется на лету
+now_box[0] = DAYTIME
+db.set_offer_kinds(KS, ["permanent"])
+db.set_offer_increased_only(KS, False)
+res3 = asyncio.run(bot.process_job(job(11003, "Замена\n21.12.2026 Python 20:00-21:00 (60 минут)")))
+assert res3.status == "excluded", res3.report_text
+assert not res3.reply_sent
+# получатель «всех заявок» тоже не получает offer, отсеянный его фильтром типов
+assert db._conn.execute(
+    "SELECT 1 FROM notifications WHERE tg_user_id=? AND dedupe_key='offer:11003:excluded'",
+    (KS,),
+).fetchone() is None
+assert db._conn.execute(
+    "SELECT 1 FROM notifications WHERE dedupe_key='report:11003:excluded'",
+).fetchone() is not None
+
+db.set_offer_kinds(KS, ["one_time"])
+db.set_offer_increased_only(KS, True)
+res4 = asyncio.run(bot.process_job(job(11004, "Замена\n21.12.2026 Python 19:00-20:00 (60 минут)")))
+assert res4.status == "excluded", res4.report_text
+assert not res4.reply_sent
+assert "без повыш. выплаты" in res4.report_text
+
+rows_before = len(client.requests)
+res5 = asyncio.run(bot.process_job(job(
+    11005,
+    "СРОЧНАЯ ЗАМЕНА\nПОВЫШЕННАЯ ВЫПЛАТА\n21.12.2026 Python 20:00-21:00 (60 минут)",
+)))
+assert res5.status == "ok" and res5.reply_sent, res5.report_text
+assert len(client.requests) == rows_before + 1
+assert db._conn.execute(
+    "SELECT 1 FROM notifications WHERE tg_user_id=? AND dedupe_key='offer:11005:ok'",
+    (KS,),
+).fetchone() is not None
+db.set_offer_kinds(KS, ["one_time", "permanent"])
+db.set_offer_increased_only(KS, False)
+print("worker kind filter OK")
 
 # 5) конфиг из env
 cfg = load_worker_config(SimpleNamespace(db_path=db_path, admin_ids=(ADMIN,)))

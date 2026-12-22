@@ -45,6 +45,7 @@ async def main() -> None:
                 BotCommand(command="subjects", description="Отслеживаемые предметы и уведомления"),
                 BotCommand(command="availability", description="Когда искать замены: расписание или свои промежутки"),
                 BotCommand(command="notifications", description="Что присылать: успешные замены или все сообщения"),
+                BotCommand(command="kinds", description="Типы замен: разовые, постоянные, повышенная выплата"),
                 BotCommand(command="cancel", description="Отменить текущий вход"),
                 BotCommand(command="help", description="Помощь"),
                 BotCommand(command="stats", description="Статистика (админ)"),

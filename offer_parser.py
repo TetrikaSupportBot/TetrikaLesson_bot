@@ -873,6 +873,8 @@ def parse_message(
             "kind": k,
             "role": r,
             "reason": reason,
+            "urgent": msg_urgent,
+            "increased_rate": msg_rate,
             "raw": raw,
         })
 
