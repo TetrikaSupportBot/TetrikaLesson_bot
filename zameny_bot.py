@@ -79,6 +79,13 @@ from offer_kinds import (
     normalize_offer_kinds,
     offer_kind_exclusion_reason,
 )
+from offer_slots import (
+    SlotSpec,
+    UserSlot,
+    build_slot_specs,
+    slot_accepts_offer,
+    slot_source_title,
+)
 from schedule_report import fetch_calendar, load_cookie, merge, subtract
 
 ROOT = Path(__file__).resolve().parent
@@ -308,6 +315,40 @@ class FlexResult:
 
 
 @dataclass
+class SlotEvaluation:
+    """Результат проверки заявки под один слот пользователя."""
+
+    slot_id: Optional[int] = None
+    title: str = ""
+    source: str = MODE_SCHEDULE
+    allowed_kinds: tuple[str, ...] = ()
+    increased_only: bool = False
+    units: list[UnitResult] = field(default_factory=list)
+    flex: list[FlexResult] = field(default_factory=list)
+    excluded_kinds: Counter = field(default_factory=Counter)
+
+    @property
+    def ok_units(self) -> list[UnitResult]:
+        return [u for u in self.units if u.status == "ok"]
+
+    @property
+    def ok_flex(self) -> list[FlexResult]:
+        return [f for f in self.flex if f.status == "ok"]
+
+    @property
+    def is_ok(self) -> bool:
+        return bool(self.ok_units or self.ok_flex)
+
+    @property
+    def filter_text(self) -> str:
+        return format_kind_filter(self.allowed_kinds, self.increased_only)
+
+    @property
+    def source_text(self) -> str:
+        return slot_source_title(self.source)
+
+
+@dataclass
 class OfferDecision:
     message_id: int
     posted_at: datetime
@@ -320,6 +361,8 @@ class OfferDecision:
     subjects: Counter = field(default_factory=Counter)
     excluded_subjects: Counter = field(default_factory=Counter)
     excluded_kinds: Counter = field(default_factory=Counter)
+    slot_results: list[SlotEvaluation] = field(default_factory=list)
+    no_slots: bool = False
     allowed_subjects: tuple[str, ...] = ()
     allowed_kinds: tuple[str, ...] = ()
     increased_only: bool = False
@@ -350,13 +393,22 @@ class OfferDecision:
         return [f for f in self.flex if f.status == "ok"]
 
 
-def evaluate_slot_unit(unit: list, posted_at: datetime, free_by_day: dict) -> UnitResult:
+def evaluate_slot_unit(
+    unit: list,
+    posted_at: datetime,
+    free_by_day: dict,
+    *,
+    check_time: bool = True,
+) -> UnitResult:
     intervals = [slot_interval(s) for s in unit]
     if any(iv is None for iv in intervals):
         return UnitResult("bad_time", slots=unit, detail="не определены дата/время/длительность")
     ivs = [iv for iv in intervals if iv is not None]
     earliest = min(st for st, _ in ivs)
     lead_min = (earliest - posted_at).total_seconds() / 60
+    if not check_time:
+        # Расписание недоступно: время не блокирует (фильтр типов уже применён).
+        return UnitResult("ok", slots=unit, intervals=ivs, lead_min=lead_min, window=None)
     if lead_min < MIN_LEAD_MIN:
         return UnitResult("lead", slots=unit, intervals=ivs, lead_min=lead_min)
     windows = []
@@ -372,7 +424,13 @@ def evaluate_slot_unit(unit: list, posted_at: datetime, free_by_day: dict) -> Un
     return UnitResult("ok", slots=unit, intervals=ivs, lead_min=lead_min, window=win)
 
 
-def evaluate_flex(flex: dict, posted_at: datetime, free_by_day: dict) -> list[FlexResult]:
+def evaluate_flex(
+    flex: dict,
+    posted_at: datetime,
+    free_by_day: dict,
+    *,
+    check_time: bool = True,
+) -> list[FlexResult]:
     dates = flex.get("dates") or ([flex["date"]] if flex.get("date") else [])
     if not dates:
         return [FlexResult("no_date", flex)]
@@ -384,6 +442,17 @@ def evaluate_flex(flex: dict, posted_at: datetime, free_by_day: dict) -> list[Fl
     out: list[FlexResult] = []
     for ds in dates:
         day = date.fromisoformat(ds)
+        if not check_time:
+            win_s = datetime.combine(day, st_t, MSK)
+            win_e = datetime.combine(day, en_t, MSK)
+            if flex.get("reason") == "time_window" and win_e > win_s:
+                blocks = [(win_s, win_e)]
+            else:
+                if win_e <= win_s:
+                    win_e = win_s + timedelta(minutes=dur)
+                blocks = [(win_s, win_e)]
+            out.append(FlexResult("ok", flex, day=day, duration_min=dur, blocks=blocks))
+            continue
         if flex.get("reason") == "time_window":
             win_s = datetime.combine(day, st_t, MSK)
             win_e = datetime.combine(day, en_t, MSK)
@@ -489,6 +558,15 @@ def pick_reply_candidate(d: OfferDecision) -> Optional[ReplyCandidate]:
     return candidates[0]
 
 
+def _pick_excluded_reason(reasons: list[str]) -> str:
+    if not reasons:
+        return "нет подходящего слота"
+    for reason in reasons:
+        if "повыш" in reason:
+            return reason
+    return reasons[0]
+
+
 def evaluate_message(
     *,
     text: str,
@@ -496,7 +574,7 @@ def evaluate_message(
     message_id: int,
     sender_id: Optional[int],
     reply_to: Optional[int],
-    free_by_day: dict,
+    free_by_day: Optional[dict] = None,
     reply_text: str = "Могу взять",
     this_chat_id: int = 0,
     topic_id: int = 0,
@@ -504,6 +582,7 @@ def evaluate_message(
     allowed_subjects: Optional[Iterable[str]] = None,
     allowed_kinds: Optional[Iterable[str]] = None,
     increased_only: bool = False,
+    slots: Optional[Iterable[SlotSpec]] = None,
 ) -> OfferDecision:
     """Разбирает сообщение и принимает решение. Ничего никуда не отправляет.
 
@@ -511,9 +590,11 @@ def evaluate_message(
     канонических). Заявки по остальным предметам получают статус excluded и
     не обрабатываются по времени.
 
-    allowed_kinds — выбранные группы типов замен (one_time / permanent; если
-    не задано — обе), increased_only — брать только с повышенной выплатой.
-    Не подходящие под фильтр слоты получают статус excluded.
+    slots — независимые слоты пользователя (источник окон + фильтр типов и
+    повышенной выплаты). Если переданы, проверка идёт по каждому слоту, и
+    заявка считается подходящей, если проходит хотя бы один слот. `slots=None`
+    сохраняет старое поведение: один слот из free_by_day + allowed_kinds /
+    increased_only. Пустой список слотов — заявки не подходят.
     """
     d = OfferDecision(message_id=message_id, posted_at=posted_at, status="ignored")
 
@@ -526,13 +607,32 @@ def evaluate_message(
         allowed = normalize_subject_set(allowed_subjects)
     allowed &= set(ALLOWED_SUBJECTS)
     d.allowed_subjects = tuple(s for s in ALLOWED_SUBJECTS if s in allowed)
-    selected_kinds = (
-        list(FILTER_KINDS)
-        if allowed_kinds is None
-        else normalize_offer_kinds(allowed_kinds)
-    )
-    d.allowed_kinds = tuple(selected_kinds)
-    d.increased_only = bool(increased_only)
+
+    if slots is None:
+        selected_kinds = (
+            list(FILTER_KINDS)
+            if allowed_kinds is None
+            else normalize_offer_kinds(allowed_kinds)
+        )
+        specs: list[SlotSpec] = [
+            SlotSpec(
+                slot_id=None,
+                title="",
+                source=MODE_SCHEDULE,
+                free_by_day=free_by_day,
+                allowed_kinds=tuple(selected_kinds),
+                increased_only=bool(increased_only),
+            )
+        ]
+        d.allowed_kinds = tuple(selected_kinds)
+        d.increased_only = bool(increased_only)
+    else:
+        specs = list(slots)
+        union_kinds: set[str] = set()
+        for spec in specs:
+            union_kinds.update(normalize_offer_kinds(spec.allowed_kinds))
+        d.allowed_kinds = tuple(k for k in FILTER_KINDS if k in union_kinds)
+        d.increased_only = bool(specs) and all(bool(s.increased_only) for s in specs)
 
     t0 = time.perf_counter()
     res = parse_message(text, posted_at, message_id=message_id, sender_id=sender_id)
@@ -546,51 +646,107 @@ def evaluate_message(
     for f in res.flexible:
         d.subjects[f.get("subject") or "без предмета"] += 1
 
-    allowed_slots = []
+    subject_slots = []
     for s in res.slots:
         if s.subject not in allowed:
             d.excluded_subjects[s.subject or "без предмета"] += 1
             continue
-        reason = offer_kind_exclusion_reason(
-            s.kind, s.increased_rate, selected_kinds, increased_only
-        )
-        if reason is not None:
-            d.excluded_kinds[reason] += 1
-            continue
-        allowed_slots.append(s)
-    allowed_flex = []
+        subject_slots.append(s)
+    subject_flex = []
     for f in res.flexible:
         if f.get("subject") not in allowed:
             d.excluded_subjects[f.get("subject") or "без предмета"] += 1
             continue
-        reason = offer_kind_exclusion_reason(
-            f.get("kind"), bool(f.get("increased_rate")), selected_kinds, increased_only
-        )
-        if reason is not None:
-            d.excluded_kinds[reason] += 1
-            continue
-        allowed_flex.append(f)
-    d.allowed_slots = len(allowed_slots)
-    d.allowed_flex = len(allowed_flex)
+        subject_flex.append(f)
 
-    for unit in build_units(allowed_slots):
-        d.units.append(evaluate_slot_unit(unit, posted_at, free_by_day))
-    for f in allowed_flex:
-        d.flex.extend(evaluate_flex(f, posted_at, free_by_day))
+    spec_kinds: list[tuple[str, ...]] = [
+        tuple(normalize_offer_kinds(spec.allowed_kinds)) for spec in specs
+    ]
+    spec_increased: list[bool] = [bool(spec.increased_only) for spec in specs]
+    per_slot_slots: list[list] = [[] for _ in specs]
+    per_slot_flex: list[list] = [[] for _ in specs]
+    per_slot_excluded: list[Counter] = [Counter() for _ in specs]
+    allowed_slots_by_subject: list = []
+    allowed_flex_by_subject: list = []
+
+    if specs:
+        for s in subject_slots:
+            reasons: list[str] = []
+            accepted = False
+            for idx, spec in enumerate(specs):
+                reason = offer_kind_exclusion_reason(
+                    s.kind, s.increased_rate, spec_kinds[idx], spec_increased[idx]
+                )
+                if reason is None:
+                    accepted = True
+                    per_slot_slots[idx].append(s)
+                else:
+                    reasons.append(reason)
+                    per_slot_excluded[idx][reason] += 1
+            if accepted:
+                allowed_slots_by_subject.append(s)
+            else:
+                d.excluded_kinds[_pick_excluded_reason(reasons)] += 1
+        for f in subject_flex:
+            reasons = []
+            accepted = False
+            for idx, spec in enumerate(specs):
+                reason = offer_kind_exclusion_reason(
+                    f.get("kind"), bool(f.get("increased_rate")),
+                    spec_kinds[idx], spec_increased[idx],
+                )
+                if reason is None:
+                    accepted = True
+                    per_slot_flex[idx].append(f)
+                else:
+                    reasons.append(reason)
+                    per_slot_excluded[idx][reason] += 1
+            if accepted:
+                allowed_flex_by_subject.append(f)
+            else:
+                d.excluded_kinds[_pick_excluded_reason(reasons)] += 1
+
+    d.allowed_slots = len(allowed_slots_by_subject)
+    d.allowed_flex = len(allowed_flex_by_subject)
+
+    for idx, spec in enumerate(specs):
+        se = SlotEvaluation(
+            slot_id=spec.slot_id,
+            title=spec.title,
+            source=spec.source,
+            allowed_kinds=spec_kinds[idx],
+            increased_only=spec_increased[idx],
+            excluded_kinds=per_slot_excluded[idx],
+        )
+        check_time = spec.free_by_day is not None
+        for unit in build_units(per_slot_slots[idx]):
+            se.units.append(
+                evaluate_slot_unit(unit, posted_at, spec.free_by_day, check_time=check_time)
+            )
+        for f in per_slot_flex[idx]:
+            se.flex.extend(
+                evaluate_flex(f, posted_at, spec.free_by_day, check_time=check_time)
+            )
+        d.slot_results.append(se)
+        d.units.extend(se.units)
+        d.flex.extend(se.flex)
     t2 = time.perf_counter()
     d.match_ms = (t2 - t1) * 1000
 
     if d.ok_units or d.ok_flex:
         d.status = "ok"
         d.draft_reply = reply_text
-    elif allowed_slots or allowed_flex or d.incomplete:
+    elif not specs and (subject_slots or subject_flex or d.incomplete):
+        d.no_slots = True
+        d.status = "excluded"
+    elif allowed_slots_by_subject or allowed_flex_by_subject or d.incomplete:
         if (
             not res.slots
             and not res.flexible
             and not (d.excluded_subjects or d.excluded_kinds)
         ):
             d.status = "unparsed"
-        elif not allowed_slots and not allowed_flex:
+        elif not allowed_slots_by_subject and not allowed_flex_by_subject:
             d.status = "excluded"
         else:
             d.status = "rejected"
@@ -640,10 +796,67 @@ def _fmt_subjects(counter: Counter) -> str:
     return ", ".join(f"{k} ×{v}" if v > 1 else str(k) for k, v in counter.items())
 
 
+def _ok_unit_lines(u: UnitResult) -> list[str]:
+    ordered = sorted(
+        u.slots,
+        key=lambda s: (slot_interval(s) or (datetime.max.replace(tzinfo=MSK),))[0],
+    )
+    parts = " + ".join(fmt_slot(s) for s in ordered)
+    primary = next((s for s in ordered if s.role in MAIN_ROLES), ordered[0])
+    win_txt = f"{u.window[0]:%H:%M}-{u.window[1]:%H:%M}" if u.window else "?"
+    rate_txt = "; 💰 повышенная выплата" if primary.increased_rate else ""
+    return [
+        f"🎯 {parts} | {primary.group_label} | {primary.kind or 'заявка'}{rate_txt}\n"
+        f"   окно Ксении: {win_txt}; запас до начала: {u.lead_min:.0f} мин"
+    ]
+
+
+def _ok_flex_lines(f: FlexResult) -> list[str]:
+    fl = f.flex
+    blocks = ", ".join(f"{a:%H:%M}-{b:%H:%M}" for a, b in f.blocks)
+    starts = []
+    for a, b in f.blocks:
+        end_start = b - timedelta(minutes=f.duration_min or 0)
+        if end_start > a:
+            starts.append(f"{a:%H:%M}-{end_start:%H:%M}")
+        else:
+            starts.append(f"{a:%H:%M}")
+    return [
+        f"🎯 Гибкое окно: {fl.get('subject')} {f.duration_min} мин ({fl.get('kind')}), "
+        f"{f.day:%d.%m}, окно заявки {fl.get('start', '')[:5]}-{fl.get('end', '')[:5]}\n"
+        f"   свободно: {blocks}; возможный старт: {', '.join(starts)}"
+    ]
+
+
+def _describe_slot_reject(se: SlotEvaluation) -> str:
+    parts: list[str] = []
+    for u in se.units:
+        if u.status != "ok":
+            parts.append(_describe_unit_reject(u))
+    for f in se.flex:
+        if f.status != "ok":
+            parts.append(_describe_flex_reject(f))
+    if parts:
+        shown = "; ".join(parts[:3])
+        if len(parts) > 3:
+            shown += f" … и ещё {len(parts) - 3}"
+        return shown
+    if se.excluded_kinds:
+        parts = [f"{k} ×{v}" for k, v in se.excluded_kinds.most_common()]
+        return "фильтр типов: " + ", ".join(parts)
+    return "нет подходящих заявок"
+
+
+def _slot_heading(se: SlotEvaluation) -> str:
+    title = se.title or "Слот"
+    return f"«{title}» ({se.filter_text}; {se.source_text})"
+
+
 def render_report(d: OfferDecision, original_text: str, *, this_chat_id: int, topic_id: int) -> str:
     link = make_message_link(this_chat_id, topic_id, d.message_id)
     head = f"#{d.message_id}"
     subjects_txt = _fmt_subjects(d.subjects)
+    multi = len(d.slot_results) > 1
     timing = f"⏱ Обработка: {d.internal_ms:.1f} мс (разбор {d.parse_ms:.1f}, подбор {d.match_ms:.1f}"
     if d.reply_ms is not None:
         timing += f", ответ в группу {d.reply_ms:.0f}"
@@ -658,31 +871,23 @@ def render_report(d: OfferDecision, original_text: str, *, this_chat_id: int, to
         lines.append(f"✅ ЗАЯВКА {head} — ПОДХОДИТ, МОЖНО БРАТЬ")
         lines.append(f"🔗 {link}")
         lines.append(f"📚 Предметы: {subjects_txt}")
-        for u in d.ok_units:
-            ordered = sorted(u.slots, key=lambda s: (slot_interval(s) or (datetime.max.replace(tzinfo=MSK),))[0])
-            parts = " + ".join(fmt_slot(s) for s in ordered)
-            primary = next((s for s in ordered if s.role in MAIN_ROLES), ordered[0])
-            win_txt = f"{u.window[0]:%H:%M}-{u.window[1]:%H:%M}" if u.window else "?"
-            rate_txt = "; 💰 повышенная выплата" if primary.increased_rate else ""
+        if not multi:
+            for u in d.ok_units:
+                lines.extend(_ok_unit_lines(u))
+            for f in d.ok_flex:
+                lines.extend(_ok_flex_lines(f))
+        else:
+            ok_slots = [se for se in d.slot_results if se.is_ok]
+            bad_slots = [se for se in d.slot_results if not se.is_ok]
             lines.append(
-                f"🎯 {parts} | {primary.group_label} | {primary.kind or 'заявка'}{rate_txt}\n"
-                f"   окно Ксении: {win_txt}; запас до начала: {u.lead_min:.0f} мин"
+                f"🎯 Подходящие слоты ({len(ok_slots)} из {len(d.slot_results)}):"
             )
-        for f in d.ok_flex:
-            fl = f.flex
-            blocks = ", ".join(f"{a:%H:%M}-{b:%H:%M}" for a, b in f.blocks)
-            starts = []
-            for a, b in f.blocks:
-                end_start = b - timedelta(minutes=f.duration_min or 0)
-                if end_start > a:
-                    starts.append(f"{a:%H:%M}-{end_start:%H:%M}")
-                else:
-                    starts.append(f"{a:%H:%M}")
-            lines.append(
-                f"🎯 Гибкое окно: {fl.get('subject')} {f.duration_min} мин ({fl.get('kind')}), "
-                f"{f.day:%d.%m}, окно заявки {fl.get('start', '')[:5]}-{fl.get('end', '')[:5]}\n"
-                f"   свободно: {blocks}; возможный старт: {', '.join(starts)}"
-            )
+            for se in ok_slots:
+                lines.append(f"   ✅ {_slot_heading(se)}")
+                for u in se.ok_units:
+                    lines.extend("   " + part for part in _ok_unit_lines(u))
+                for f in se.ok_flex:
+                    lines.extend("   " + part for part in _ok_flex_lines(f))
         if d.reply_sent:
             lines.append(f"✅ ОТВЕТ ОТПРАВЛЕН В ГРУППУ: «{d.reply_text}»"
                          + (f" (id={d.reply_message_id})" if d.reply_message_id else ""))
@@ -693,22 +898,52 @@ def render_report(d: OfferDecision, original_text: str, *, this_chat_id: int, to
         else:
             lines.append(f"💬 Черновик ответа: «{d.draft_reply}»")
             lines.append("🚫 В группу НЕ отправлено (DRY-RUN)")
-        rejected = [u for u in d.units if u.status != "ok"]
-        if rejected:
-            lines.append("↪️ Другие слоты этого сообщения не подошли:")
-            for u in rejected[:6]:
-                lines.append(f"   • {_describe_unit_reject(u)}")
+        if not multi:
+            rejected = [u for u in d.units if u.status != "ok"]
+            if rejected:
+                lines.append("↪️ Другие слоты этого сообщения не подошли:")
+                for u in rejected[:6]:
+                    lines.append(f"   • {_describe_unit_reject(u)}")
+        else:
+            bad_slots = [se for se in d.slot_results if not se.is_ok]
+            if bad_slots:
+                lines.append("↪️ Другие слоты не подошли:")
+                for se in bad_slots:
+                    lines.append(
+                        f"   • {_slot_heading(se)}: {_describe_slot_reject(se)}"
+                    )
         lines.append(timing)
     elif d.status == "rejected":
         lines.append(f"❌ ЗАЯВКА {head} — НЕ ПОДХОДИТ")
         lines.append(f"🔗 {link}")
         lines.append(f"📚 Предметы: {subjects_txt}")
-        for u in d.units:
-            if u.status != "ok":
-                lines.append(f"• {_describe_unit_reject(u)}")
-        for f in d.flex:
-            if f.status != "ok":
-                lines.append(f"• {_describe_flex_reject(f)}")
+        if not multi:
+            for u in d.units:
+                if u.status != "ok":
+                    lines.append(f"• {_describe_unit_reject(u)}")
+            for f in d.flex:
+                if f.status != "ok":
+                    lines.append(f"• {_describe_flex_reject(f)}")
+        else:
+            for se in d.slot_results:
+                lines.append(f"🔸 Слот {_slot_heading(se)}:")
+                has_detail = False
+                for u in se.units:
+                    if u.status != "ok":
+                        lines.append(f"   • {_describe_unit_reject(u)}")
+                        has_detail = True
+                for f in se.flex:
+                    if f.status != "ok":
+                        lines.append(f"   • {_describe_flex_reject(f)}")
+                        has_detail = True
+                if not has_detail:
+                    if se.excluded_kinds:
+                        parts = ", ".join(
+                            f"{k} ×{v}" for k, v in se.excluded_kinds.most_common()
+                        )
+                        lines.append(f"   • фильтр типов: {parts}")
+                    else:
+                        lines.append("   • нет подходящих заявок")
         lines.append(timing)
     elif d.status == "excluded":
         lines.append(f"⏭ ЗАЯВКА {head} — ВНЕ ФИЛЬТРА (не обрабатываю)")
@@ -719,12 +954,25 @@ def render_report(d: OfferDecision, original_text: str, *, this_chat_id: int, to
             else "все предметы выключены"
         )
         lines.append(f"📚 Предметы: {parts or subjects_txt} (фильтр: {filter_txt})")
-        if d.excluded_kinds:
-            kind_parts = ", ".join(f"{k} ×{v}" for k, v in d.excluded_kinds.most_common())
+        if d.no_slots:
             lines.append(
-                f"🎯 Типы: {kind_parts} "
-                f"(фильтр: {format_kind_filter(d.allowed_kinds, d.increased_only)})"
+                "⚙️ Слоты поиска замен не настроены — заявка не обрабатывается. "
+                "Добавь слот в меню бота."
             )
+        elif d.excluded_kinds:
+            kind_parts = ", ".join(f"{k} ×{v}" for k, v in d.excluded_kinds.most_common())
+            if not multi:
+                lines.append(
+                    f"🎯 Типы: {kind_parts} "
+                    f"(фильтр: {format_kind_filter(d.allowed_kinds, d.increased_only)})"
+                )
+            else:
+                lines.append(f"🎯 Типы: {kind_parts}")
+                for se in d.slot_results:
+                    ex = ", ".join(f"{k} ×{v}" for k, v in se.excluded_kinds.most_common())
+                    lines.append(
+                        f"   • {_slot_heading(se)}: {ex or '—'}"
+                    )
         lines.append(timing)
     elif d.status == "unparsed":
         lines.append(f"⚠️ ЗАЯВКА {head} — НЕ РАЗОБРАНА")
@@ -1064,10 +1312,21 @@ class MultibotNotifier:
         posted_at = getattr(d, "posted_at", None)
         if posted_at is None:
             return None
-        unit_intervals = [
-            u.intervals for u in (getattr(d, "units", None) or [])
-            if getattr(u, "intervals", None)
-        ]
+        unit_entries: list[dict[str, Any]] = []
+        for u in getattr(d, "units", None) or []:
+            intervals = getattr(u, "intervals", None)
+            if not intervals:
+                continue
+            entry: dict[str, Any] = {"intervals": intervals}
+            parts: list[dict[str, Any]] = []
+            for s in getattr(u, "slots", None) or []:
+                parts.append({
+                    "kind": getattr(s, "kind", None),
+                    "increased_rate": bool(getattr(s, "increased_rate", False)),
+                })
+            if parts:
+                entry["parts"] = parts
+            unit_entries.append(entry)
         flex_items: list[dict] = []
         for f in getattr(d, "flex", None) or []:
             day = getattr(f, "day", None)
@@ -1079,9 +1338,44 @@ class MultibotNotifier:
                 "duration_min": getattr(f, "duration_min", None) or fl.get("duration_min"),
                 "flex": fl,
             })
-        if not unit_intervals and not flex_items:
+        if not unit_entries and not flex_items:
             return None
-        return build_availability_payload(posted_at, unit_intervals, flex_items)
+        return build_availability_payload(posted_at, unit_entries, flex_items)
+
+    @staticmethod
+    def _slots_for_conn(
+        conn: sqlite3.Connection, tg_user_id: int
+    ) -> Optional[list[UserSlot]]:
+        """Слоты пользователя из таблицы user_slots.
+
+        None — таблицы ещё нет (старая БД до запуска нового мультибота).
+        """
+        try:
+            rows = conn.execute(
+                "SELECT * FROM user_slots WHERE tg_user_id = ? ORDER BY position, id",
+                (int(tg_user_id),),
+            ).fetchall()
+        except sqlite3.Error:
+            return None
+        out: list[UserSlot] = []
+        for row in rows:
+            out.append(
+                UserSlot(
+                    id=int(row["id"]),
+                    tg_user_id=int(row["tg_user_id"]),
+                    position=int(row["position"] or 0),
+                    title=row["title"] or "",
+                    source=(
+                        "custom"
+                        if str(row["source"] or "").strip().lower() == "custom"
+                        else "schedule"
+                    ),
+                    custom_availability=row["custom_availability"],
+                    offer_kinds=row["offer_kinds"],
+                    offer_increased_only=int(row["offer_increased_only"] or 0),
+                )
+            )
+        return out
 
     def enqueue_offer(self, d: OfferDecision) -> int:
         """Ставит уведомление о заявке подходящим пользователям."""
@@ -1111,6 +1405,10 @@ class MultibotNotifier:
                 ).fetchall()
                 for row in rows:
                     user_id = int(row["tg_user_id"])
+                    user_slots = self._slots_for_conn(conn, user_id)
+                    if user_slots is not None and not user_slots:
+                        # Слоты не настроены — заявки пользователю не подходят.
+                        continue
                     # Получатели «всех заявок» (Ксения) получают каждую заявку как отчёт:
                     # без отсева по предметам и доступности.
                     always = user_id in always_ids
@@ -1127,15 +1425,35 @@ class MultibotNotifier:
                         matched = [s for s in offer_subjects if s in tracked]
                         if not matched:
                             continue
-                    mode = (self._row_opt(row, "availability_mode") or MODE_SCHEDULE).strip().lower()
-                    if availability_payload is not None and mode == MODE_CUSTOM and not always:
-                        windows = parse_custom_availability(
-                            self._row_opt(row, "custom_availability")
-                        )
-                        if windows and not offer_matches_availability(
-                            availability_payload, CustomFreeDays(windows)
+                    if (
+                        availability_payload is not None
+                        and not always
+                        and user_slots
+                        and all(s.source_value == "custom" for s in user_slots)
+                    ):
+                        if not any(
+                            slot_accepts_offer(
+                                s,
+                                None,
+                                availability_payload,
+                                CustomFreeDays(s.custom_windows),
+                            )
+                            for s in user_slots
                         ):
                             continue
+                    elif user_slots is None:
+                        # Старая БД без user_slots: legacy-проверка custom-режима.
+                        mode = (
+                            self._row_opt(row, "availability_mode") or MODE_SCHEDULE
+                        ).strip().lower()
+                        if availability_payload is not None and mode == MODE_CUSTOM and not always:
+                            windows = parse_custom_availability(
+                                self._row_opt(row, "custom_availability")
+                            )
+                            if windows and not offer_matches_availability(
+                                availability_payload, CustomFreeDays(windows)
+                            ):
+                                continue
                     body: dict[str, Any] = {
                         "message_id": d.message_id,
                         "status": d.status,
@@ -1196,6 +1514,7 @@ class ZamenyBot:
         subject_provider: Optional[Callable[[], Optional[set[str]]]] = None,
         allowed_kinds: Optional[Iterable[str]] = None,
         increased_only: bool = False,
+        user_slots: Optional[Iterable[UserSlot]] = None,
         now_provider: Optional[Callable[[], datetime]] = None,
     ) -> None:
         self.client = client
@@ -1208,6 +1527,11 @@ class ZamenyBot:
             else set(FILTER_KINDS)
         )
         self.increased_only = bool(increased_only)
+        # None — legacy-режим одного слота из availability_mode/custom_windows;
+        # список (возможно пустой) — независимые слоты пользователя.
+        self.user_slots: Optional[list[UserSlot]] = (
+            list(user_slots) if user_slots is not None else None
+        )
         self.now_provider: Callable[[], datetime] = now_provider or (lambda: datetime.now(MSK))
         self.chat_id = chat_id
         self.topic_id = topic_id
@@ -1321,25 +1645,43 @@ class ZamenyBot:
         posted_msk = job.message_date.astimezone(MSK)
         base_free = self.schedule.snapshot()
         reserved = await asyncio.to_thread(self.store.reservations)
-        if self.availability_mode == MODE_CUSTOM:
-            # свои промежутки по дням недели минус уже взятые ботом уроки
-            free = CustomFreeDays(self.custom_windows, reserved=reserved)
+        if self.user_slots is not None:
+            slot_specs = build_slot_specs(
+                self.user_slots, base_free=base_free, reserved=reserved
+            )
+            d = evaluate_message(
+                text=job.text,
+                posted_at=posted_msk,
+                message_id=job.message_id,
+                sender_id=job.sender_id,
+                reply_to=job.reply_to,
+                free_by_day=None,
+                reply_text=self.reply_text,
+                this_chat_id=self.chat_id,
+                topic_id=self.topic_id,
+                allowed_subjects=self.allowed_subjects_now(),
+                slots=slot_specs,
+            )
         else:
-            free = apply_reservations(base_free, reserved)
-        d = evaluate_message(
-            text=job.text,
-            posted_at=posted_msk,
-            message_id=job.message_id,
-            sender_id=job.sender_id,
-            reply_to=job.reply_to,
-            free_by_day=free,
-            reply_text=self.reply_text,
-            this_chat_id=self.chat_id,
-            topic_id=self.topic_id,
-            allowed_subjects=self.allowed_subjects_now(),
-            allowed_kinds=self.allowed_kinds,
-            increased_only=self.increased_only,
-        )
+            if self.availability_mode == MODE_CUSTOM:
+                # свои промежутки по дням недели минус уже взятые ботом уроки
+                free = CustomFreeDays(self.custom_windows, reserved=reserved)
+            else:
+                free = apply_reservations(base_free, reserved)
+            d = evaluate_message(
+                text=job.text,
+                posted_at=posted_msk,
+                message_id=job.message_id,
+                sender_id=job.sender_id,
+                reply_to=job.reply_to,
+                free_by_day=free,
+                reply_text=self.reply_text,
+                this_chat_id=self.chat_id,
+                topic_id=self.topic_id,
+                allowed_subjects=self.allowed_subjects_now(),
+                allowed_kinds=self.allowed_kinds,
+                increased_only=self.increased_only,
+            )
         d.auto_reply = self.auto_reply
 
         if d.status == "ok" and self.auto_reply:

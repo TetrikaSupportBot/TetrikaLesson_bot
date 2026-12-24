@@ -331,17 +331,17 @@ all_cb = [b.callback_data for row in kb.inline_keyboard for b in row]
 assert all(len(c.encode()) <= 64 for c in all_cb), all_cb
 assert all_cb.count("subj_test") == 1
 assert "subj_toggle:0" in all_cb and "subjects_all" in all_cb and "subjects_none" in all_cb
-assert "avail_menu" in all_cb
+assert "slots_menu" in all_cb
 assert len([b for row in kb.inline_keyboard for b in row if b.callback_data.startswith("subj_toggle:")]) == 10
 menu_cb = [b.callback_data for row in main_menu_kb(u201).inline_keyboard for b in row]
-assert "subjects_menu" in menu_cb and "avail_menu" in menu_cb, menu_cb
+assert "subjects_menu" in menu_cb and "slots_menu" in menu_cb, menu_cb
 
 sm = subjects_menu_text(u201)
 assert "Scratch 1-2 класс" in sm and "Scratch 3-4 класс" not in sm, sm
 sm_all = subjects_menu_text(db.get_user(202))
 for name in ALLOWED_SUBJECTS:
     assert name in sm_all, (name, sm_all)
-assert "Когда искать замены" in sm_all
+assert "Слоты поиска замен" in sm_all
 status = status_text(u201)
 assert "Отслеживаемые предметы" in status and "Scratch 1-2 класс" in status, status
 assert "по свободным часам из расписания Тетрики" in status, status
@@ -376,8 +376,8 @@ ascb = [b.callback_data for row in a_sched.inline_keyboard for b in row]
 assert "avail_mode:schedule" in ascb and "avail_edit" in ascb and "avail_clear" not in ascb, ascb
 assert "по свободным часам" in availability_menu_text(u201)
 
-# типы замен: клавиатура, тексты, статус, кнопка в меню и в «Что присылать»
-assert "kinds_menu" in menu_cb
+# типы замен: клавиатура, тексты, статус (управление — в слотах)
+assert "slots_menu" in menu_cb
 kcb = [b.callback_data for row in kinds_kb(u201).inline_keyboard for b in row]
 assert "kinds_toggle:one_time" in kcb and "kinds_toggle:permanent" in kcb
 assert "kinds_rate:on" in kcb and all(len(c.encode()) <= 64 for c in kcb), kcb

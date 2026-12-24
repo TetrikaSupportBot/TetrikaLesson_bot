@@ -11,3 +11,5 @@ class ConnectStates(StatesGroup):
     waiting_tetrika_code = State()
     waiting_tetrika_cookie = State()
     waiting_availability = State()
+    waiting_slot_title = State()
+    waiting_slot_custom = State()

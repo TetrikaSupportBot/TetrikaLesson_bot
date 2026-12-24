@@ -16,6 +16,7 @@ from .subjects_flow import router as subjects_router
 from .availability_flow import router as availability_router
 from .notify_flow import router as notify_router
 from .kinds_flow import router as kinds_router
+from .slots_flow import router as slots_router
 from .power_flow import router as power_router
 from .telegram_auth import check_target_chat, display_name, make_client
 from .tetrika import validate_tetrika
@@ -49,6 +50,7 @@ router.include_router(subjects_router)
 router.include_router(availability_router)
 router.include_router(notify_router)
 router.include_router(kinds_router)
+router.include_router(slots_router)
 router.include_router(power_router)
 
 
@@ -115,6 +117,8 @@ async def cmd_stats(message: Message, settings: Settings, db: Database) -> None:
         f"Тетрика подключена: {stats['tetrika_linked']}\n"
         f"Автоответ включён: {stats['auto_reply']}\n"
         f"Свои промежутки доступности: {stats.get('availability_custom', 0)}\n"
+        f"Слотов поиска замен: {stats.get('slots_total', 0)} "
+        f"(из них свои промежутки: {stats.get('slots_custom', 0)})\n"
         f"Уведомления «все сообщения»: {stats.get('notify_all', 0)}\n"
         f"Ежечасные отчёты включены: {stats.get('notify_heartbeat', 0)}\n"
         f"Бот включён: {stats.get('bot_enabled', 0)}, выключен: {stats.get('bot_disabled', 0)}\n"

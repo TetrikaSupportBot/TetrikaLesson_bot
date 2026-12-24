@@ -527,9 +527,26 @@ def offer_matches_availability(
     return False
 
 
+def apply_reservations(
+    free_by_day: Mapping[date, list[tuple[datetime, datetime]]],
+    reserved: Iterable[tuple[datetime, datetime]],
+) -> dict[date, list[tuple[datetime, datetime]]]:
+    """Вычитает из свободных окон уже взятые ботом уроки (резервы)."""
+    reserved_list = list(reserved or [])
+    if not reserved_list:
+        return dict(free_by_day)
+    cuts_by_day: dict[date, list[tuple[datetime, datetime]]] = {}
+    for start, end in reserved_list:
+        cuts_by_day.setdefault(start.astimezone(MSK).date(), []).append((start, end))
+    out = dict(free_by_day)
+    for day, cuts in cuts_by_day.items():
+        out[day] = _subtract_intervals(out.get(day, []), _merge_intervals(cuts))
+    return out
+
+
 def build_availability_payload(
     posted_at: datetime,
-    unit_intervals: Iterable[Iterable[tuple[datetime, datetime]]],
+    unit_intervals: Iterable[Any],
     flex_items: Iterable[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Компактное описание времени заявки для проверки доступности получателя.
@@ -537,10 +554,34 @@ def build_availability_payload(
     Формат совместим с offer_matches_availability():
       {"posted_at": iso, "units": [{"intervals": [[iso, iso], ...]}],
        "flex": [{"day": "YYYY-MM-DD", "duration_min": 60, "flex": {...}}]}
+
+    Элемент unit_intervals может быть как списком интервалов, так и словарём
+    с готовыми полями (например, `kind`/`increased_rate`/`parts`) — они
+    сохраняются в payload для точной повторной проверки фильтра слота.
     """
     units: list[dict[str, Any]] = []
-    for intervals in unit_intervals:
-        pairs = [[start.isoformat(), end.isoformat()] for start, end in intervals]
+    for entry in unit_intervals:
+        if isinstance(entry, Mapping):
+            raw_pairs = entry.get("intervals") or []
+            item = {k: v for k, v in entry.items() if k != "intervals"}
+            pairs: list[list[str]] = []
+            for pair in raw_pairs:
+                try:
+                    a, b = pair[0], pair[1]
+                except Exception:  # noqa: BLE001
+                    continue
+                if isinstance(a, datetime) and isinstance(b, datetime):
+                    pairs.append([a.isoformat(), b.isoformat()])
+                elif isinstance(a, str) and isinstance(b, str):
+                    pairs.append([a, b])
+            if pairs:
+                item["intervals"] = pairs
+                units.append(item)
+            continue
+        pairs = []
+        for start, end in entry:
+            if isinstance(start, datetime) and isinstance(end, datetime):
+                pairs.append([start.isoformat(), end.isoformat()])
         if pairs:
             units.append({"intervals": pairs})
     flex: list[dict[str, Any]] = []

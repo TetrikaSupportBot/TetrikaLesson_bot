@@ -43,9 +43,10 @@ async def main() -> None:
             [
                 BotCommand(command="start", description="Подключить аккаунты"),
                 BotCommand(command="subjects", description="Отслеживаемые предметы и уведомления"),
-                BotCommand(command="availability", description="Когда искать замены: расписание или свои промежутки"),
+                BotCommand(command="slots", description="Слоты поиска замен: окна и типы замен"),
+                BotCommand(command="availability", description="Когда искать замены (первый слот)"),
                 BotCommand(command="notifications", description="Что присылать: успешные замены или все сообщения"),
-                BotCommand(command="kinds", description="Типы замен: разовые, постоянные, повышенная выплата"),
+                BotCommand(command="kinds", description="Типы замен первого слота"),
                 BotCommand(command="cancel", description="Отменить текущий вход"),
                 BotCommand(command="help", description="Помощь"),
                 BotCommand(command="stats", description="Статистика (админ)"),

@@ -17,6 +17,12 @@ from aiogram.types import LinkPreviewOptions
 
 import availability as av
 import delivery_rules as rules
+from offer_slots import (
+    SOURCE_CUSTOM,
+    SOURCE_SCHEDULE,
+    slot_accepts_kind_info,
+    slot_accepts_offer,
+)
 
 from .availability_service import (
     UserFreeWindowsCache,
@@ -67,30 +73,43 @@ async def _offer_fits_recipient(
             payload_data = json.loads(payload_raw)
         except (TypeError, ValueError):
             payload_data = None
-    if isinstance(payload_data, dict):
-        offer_kinds = payload_data.get("offer_kinds")
-        if isinstance(offer_kinds, list) and offer_kinds:
-            if not any(k in user.offer_kinds_list for k in offer_kinds):
-                return "не подходит по типу замены"
-            if user.offer_increased_only_value and not payload_data.get("increased_rate"):
-                return "нужна только повышенная выплата"
+    slots = list(user.slots or ())
+    if not slots:
+        # Пустой список слотов — заявки не подходят.
+        return "слоты поиска замен не настроены"
     if rules.is_always_notified_user(user_id):
-        # Ксении все заявки приходят в бот без фильтра доступности и режима
+        # Ксении все заявки приходят в бот без фильтра доступности и времени,
+        # но её слоты всё равно определяют фильтр типов замен/выплаты.
+        if isinstance(payload_data, dict) and not any(
+            slot_accepts_kind_info(slot, payload_data) for slot in slots
+        ):
+            return "не подходит по типу замены / выплате"
         return None
     status = payload_data.get("status") if isinstance(payload_data, dict) else None
     if user.notify_scope_value == "success" and status and status != "ok":
         return f"только успешные замены (статус {status})"
     offer_avail = extract_offer_availability(notification.get("payload"))
-    if offer_avail is None:
-        return None
     free = None
     free_error = None
-    if user.availability_mode_value == av.MODE_SCHEDULE and free_cache is not None:
+    if (
+        offer_avail is not None
+        and free_cache is not None
+        and any(slot.source_value == SOURCE_SCHEDULE for slot in slots)
+    ):
         free, free_error = await free_cache.get(user_id)
-    fits = await asyncio.to_thread(fits_user_availability, user, offer_avail, free)
+    fits = False
+    for slot in slots:
+        if slot.source_value == SOURCE_CUSTOM:
+            slot_free: Any = av.CustomFreeDays(slot.custom_windows)
+        else:
+            slot_free = free
+        if await asyncio.to_thread(
+            slot_accepts_offer, slot, payload_data, offer_avail, slot_free
+        ):
+            fits = True
+            break
     if not fits:
-        mode_txt = "свои промежутки" if user.availability_mode_value == av.MODE_CUSTOM else "расписание Тетрики"
-        return f"не подходит по доступности ({mode_txt})"
+        return "не подходит ни под один слот (типы/выплата или время)"
     if free_error:
         log.warning(
             "Уведомление %s: не удалось проверить расписание пользователя %s (%s) — отправляю без фильтра",

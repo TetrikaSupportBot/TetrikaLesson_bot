@@ -22,6 +22,18 @@ from offer_kinds import (
     KIND_PERMANENT,
     format_kind_filter,
 )
+from offer_slots import (
+    MAX_SLOTS,
+    SOURCE_CUSTOM,
+    SOURCE_SCHEDULE,
+    format_slot_source,
+    format_slot_summary,
+    format_slots_summary,
+    slot_display_name,
+    slot_label,
+    slot_short_summary,
+    slot_source_title,
+)
 
 from .db import Database, User
 from .subjects import ALLOWED_SUBJECTS
@@ -32,6 +44,24 @@ NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 def e(value: Any) -> str:
     return html.escape(str(value or ""), quote=False)
+
+
+def _clip_plain(value: Any, limit: int) -> str:
+    text = str(value or "")
+    if len(text) <= limit:
+        return text
+    return text[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _clip_html(escaped: str, limit: int) -> str:
+    """Обрезает уже экранированный HTML-текст, не разрывая сущность (&amp; и т.п.)."""
+    if len(escaped) <= limit:
+        return escaped
+    cut = escaped[: max(1, limit - 1)]
+    amp = cut.rfind("&")
+    if amp != -1 and cut.rfind(";") < amp:
+        cut = cut[:amp]
+    return cut.rstrip() + "…"
 
 
 def btn(text: str, data: str) -> InlineKeyboardButton:
@@ -74,8 +104,7 @@ def main_menu_kb(user: Optional[User]) -> InlineKeyboardMarkup:
     else:
         rows.append([btn("📊 Мой статус", "status")])
         rows.append([btn("📚 Отслеживаемые предметы", "subjects_menu")])
-        rows.append([btn("🕓 Когда искать замены", "avail_menu")])
-        rows.append([btn("🎯 Типы замен", "kinds_menu")])
+        rows.append([btn("🎯 Слоты поиска замен", "slots_menu")])
         rows.append([btn("🔔 Что присылать", "notif_menu")])
         if user is not None and not user.bot_enabled_value:
             rows.append([btn("▶️ Включить бота", "bot_toggle")])
@@ -88,7 +117,7 @@ def main_menu_kb(user: Optional[User]) -> InlineKeyboardMarkup:
         rows.append([btn("🔑 Обновить доступ к Тетрике", "connect_tetrika")])
     if (has_tg or has_tet) and not (has_tg and has_tet):
         rows.append([btn("📚 Отслеживаемые предметы", "subjects_menu")])
-        rows.append([btn("🕓 Когда искать замены", "avail_menu")])
+        rows.append([btn("🎯 Слоты поиска замен", "slots_menu")])
 
     if has_tg and has_tet:
         rows.append([btn("❓ Помощь", "how_it_works")])
@@ -177,6 +206,7 @@ def status_kb(user: Optional[User]) -> InlineKeyboardMarkup:
         rows.append([btn("✅ Проверить Тетрику", "check_tetrika")])
     if user and (user.has_telegram or user.has_tetrika):
         rows.append([btn("📚 Отслеживаемые предметы", "subjects_menu")])
+        rows.append([btn("🎯 Слоты поиска замен", "slots_menu")])
         rows.append([btn("🔔 Что присылать", "notif_menu")])
     if user and user.has_telegram and user.has_tetrika:
         if user.bot_enabled_value:
@@ -211,8 +241,8 @@ def subjects_menu_text(user: Optional[User]) -> str:
         "Изменения применяются к новым заявкам."
     )
     lines.append(
-        "🕓 Когда искать замены (по свободным часам из расписания Тетрики или по своим "
-        "промежуткам) настраивается кнопкой «🕓 Когда искать замены»."
+        "🎯 Когда и какие замены искать (несколько слотов: расписание Тетрики или свои "
+        "промежутки + свои типы замен) настраивается кнопкой «🎯 Слоты поиска замен»."
     )
     return "\n".join(lines)
 
@@ -229,7 +259,7 @@ def subjects_kb(user: Optional[User]) -> InlineKeyboardMarkup:
             btn("⬜ Снять все", "subjects_none"),
         ]
     )
-    rows.append([btn("🕓 Когда искать замены", "avail_menu")])
+    rows.append([btn("🎯 Слоты поиска замен", "slots_menu")])
     rows.append([btn("🔔 Проверить уведомления", "subj_test")])
     rows.append([btn("⬅️ В меню", "menu")])
     return kb(*rows)
@@ -278,7 +308,7 @@ def notify_kb(user: Optional[User]) -> InlineKeyboardMarkup:
         rows.append([btn("🕘 Ежечасный отчёт: включён", "notif_heartbeat:off")])
     else:
         rows.append([btn("🔕 Ежечасный отчёт: выключен", "notif_heartbeat:on")])
-    rows.append([btn("🎯 Типы замен", "kinds_menu")])
+    rows.append([btn("🎯 Слоты поиска замен", "slots_menu")])
     rows.append([btn("⬅️ В меню", "menu")])
     return kb(*rows)
 
@@ -311,7 +341,8 @@ def kinds_menu_text(user: Optional[User]) -> str:
         + ("💰 только повышенная" if increased_only else "любая"),
         "",
         "Если оба типа выключены, уведомления о заявках не приходят и автоответ в группу "
-        "не срабатывает. Настройка применяется к новым заявкам.",
+        "не срабатывает. Настройка применяется к новым заявкам. Эта команда меняет "
+        "первый слот; отдельные типы замен для каждого слота — в «🎯 Слоты поиска замен»."
     ]
     return "\n".join(lines)
 
@@ -366,7 +397,10 @@ def availability_menu_text(user: Optional[User]) -> str:
     else:
         lines.append("Сейчас: 📅 по свободным часам из расписания Тетрики")
     lines.append("")
-    lines.append("Режим применяется к новым уведомлениям о заявках.")
+    lines.append(
+        "Режим применяется к новым уведомлениям. Эта команда меняет первый слот; "
+        "несколько слотов и отдельные типы замен настраиваются в «🎯 Слоты поиска замен»."
+    )
     return "\n".join(lines)
 
 
@@ -397,6 +431,176 @@ def availability_kb(user: Optional[User]) -> InlineKeyboardMarkup:
 
 def avail_cancel_kb() -> InlineKeyboardMarkup:
     return kb([btn("❌ Отменить ввод", "avail_cancel")])
+
+
+# ---------------------------------------------------------------------------
+# Слоты поиска замен: несколько независимых правил «окна + фильтр»
+# ---------------------------------------------------------------------------
+
+
+def _slot_index(user: Optional[User], slot) -> int:
+    if user is not None:
+        for idx, item in enumerate(getattr(user, "slots", ()) or (), 1):
+            if slot.id is not None and item.id == slot.id:
+                return idx
+        for idx, item in enumerate(getattr(user, "slots", ()) or (), 1):
+            if item == slot:
+                return idx
+    return 1
+
+
+def slots_menu_text(user: Optional[User]) -> str:
+    slots = list(getattr(user, "slots", ()) or ()) if user else []
+    lines = [
+        "🎯 <b>Слоты поиска замен</b>",
+        "",
+        "Слот — это отдельное правило: когда и какие заявки брать. Заявка подходит, "
+        "если она целиком помещается хотя бы в один слот и проходит его фильтр типов "
+        "замен и выплаты.",
+        "",
+        "В каждом слоте можно выбрать:",
+        "• 📅 свободные часы из расписания Тетрики или 🕓 свои промежутки по дням;",
+        "• типы замен: разовые, постоянные и 💰 только с повышенной выплатой;",
+        "• своё название, чтобы не путать слоты.",
+        "",
+    ]
+    if slots:
+        lines.append(
+            f"Сейчас слотов: <b>{len(slots)}</b> из {MAX_SLOTS}:"
+        )
+        for idx, slot in enumerate(slots, 1):
+            plain = f"{idx}. {slot_label(slot, idx)} — {format_slot_summary(slot)}"
+            # Держим строку в разумных пределах: 20 слотов с длинными
+            # промежутками не должны превышать лимит Telegram (4096 символов).
+            lines.append(_clip_html(e(_clip_plain(plain, 150)), 160))
+    else:
+        lines.append(
+            "⚠️ Сейчас слотов нет — заявки не обрабатываются и автоответ не срабатывает. "
+            "Нажми «➕ Добавить слот»."
+        )
+    return "\n".join(lines)
+
+
+def slots_kb(user: Optional[User]) -> InlineKeyboardMarkup:
+    slots = list(getattr(user, "slots", ()) or ()) if user else []
+    rows: list[list[InlineKeyboardButton]] = []
+    for idx, slot in enumerate(slots, 1):
+        rows.append(
+            [
+                btn(
+                    _clip_plain(
+                        f"{idx}. {slot_label(slot, idx)} — {slot_short_summary(slot)}",
+                        60,
+                    ),
+                    f"slot_open:{slot.id}",
+                )
+            ]
+        )
+    if len(slots) < MAX_SLOTS:
+        rows.append([btn("➕ Добавить слот", "slot_add")])
+    rows.append([btn("⬅️ В меню", "menu")])
+    return kb(*rows)
+
+
+def slot_menu_text(user: Optional[User], slot) -> str:
+    idx = _slot_index(user, slot)
+    source = slot.source_value
+    lines = [
+        f"🎯 <b>Слот «{e(slot_label(slot, idx))}»</b>",
+        "",
+        f"📌 Источник окон: {e(slot_source_title(source))}",
+    ]
+    if source == SOURCE_CUSTOM:
+        lines.append(
+            "• Промежутки: " + e(format_custom_availability(slot.custom_windows))
+        )
+    else:
+        lines.append(
+            "• Свободные окна берутся из расписания Тетрики (урок целиком в окне, "
+            "без наложений, запас до начала ≥ 60 минут)."
+        )
+    lines.append(
+        "• Типы замен: "
+        + e(format_kind_filter(slot.allowed_kinds_list, slot.increased_only_value))
+    )
+    lines.append("")
+    lines.append(
+        "Заявка подходит под слот, если время попадает в окна слота и тип замены "
+        "проходит его фильтр. Если у тебя несколько слотов, достаточно подойти хотя бы "
+        "одному из них."
+    )
+    return "\n".join(lines)
+
+
+def slot_kb(user: Optional[User], slot) -> InlineKeyboardMarkup:
+    slot_id = slot.id
+    source = slot.source_value
+    rows: list[list[InlineKeyboardButton]] = []
+    rows.append([btn("✏️ Изменить название", f"slot_title:{slot_id}")])
+    rows.append(
+        [
+            btn(
+                "📅 Расписание Тетрики ✅"
+                if source == SOURCE_SCHEDULE
+                else "📅 Расписание Тетрики",
+                f"slot_src:{slot_id}:schedule",
+            )
+        ]
+    )
+    rows.append(
+        [
+            btn(
+                "🕓 Свои промежутки ✅"
+                if source == SOURCE_CUSTOM
+                else "🕓 Свои промежутки",
+                f"slot_src:{slot_id}:custom",
+            )
+        ]
+    )
+    if slot.custom_windows:
+        rows.append([btn("✏️ Изменить промежутки", f"slot_custom:{slot_id}")])
+    else:
+        rows.append([btn("✏️ Задать свои промежутки", f"slot_custom:{slot_id}")])
+    chosen = set(slot.allowed_kinds_list)
+    kind_buttons: list[InlineKeyboardButton] = []
+    for kind in FILTER_KINDS:
+        mark = "✅" if kind in chosen else "⬜"
+        kind_buttons.append(btn(f"{mark} {KIND_LABELS[kind]}", f"slot_kind:{slot_id}:{kind}"))
+    rows.append(kind_buttons)
+    inc = slot.increased_only_value
+    rows.append(
+        [
+            btn(
+                "✅ 💰 Только с повышенной выплатой"
+                if inc
+                else "⬜ 💰 Только с повышенной выплатой",
+                f"slot_rate:{slot_id}:{'off' if inc else 'on'}",
+            )
+        ]
+    )
+    rows.append([btn("🗑 Удалить слот", f"slot_del:{slot_id}")])
+    rows.append([btn("⬅️ К слотам", "slots_menu"), btn("🏠 В меню", "menu")])
+    return kb(*rows)
+
+
+def slot_delete_text(user: Optional[User], slot) -> str:
+    idx = _slot_index(user, slot)
+    return (
+        f"🗑 Удалить слот «{e(slot_label(slot, idx))}»?\n\n"
+        f"Он больше не будет использоваться для уведомлений и автоответа.\n"
+        f"Остальные слоты останутся как есть."
+    )
+
+
+def slot_delete_kb(slot_id: Optional[int]) -> InlineKeyboardMarkup:
+    return kb(
+        [btn("🗑 Да, удалить слот", f"slot_del_yes:{slot_id}")],
+        [btn("⬅️ Нет, назад", f"slot_open:{slot_id}")],
+    )
+
+
+def slot_input_cancel_kb(slot_id: Optional[int]) -> InlineKeyboardMarkup:
+    return kb([btn("❌ Отменить ввод", f"slot_open:{slot_id}")])
 
 
 def disconnect_menu_kb(user: Optional[User]) -> InlineKeyboardMarkup:
@@ -457,20 +661,35 @@ def status_text(user: Optional[User]) -> str:
     else:
         lines.append("📚 Отслеживаемые предметы: не выбраны")
         lines.append("🔕 Уведомления выключены — включи предметы в «📚 Отслеживаемые предметы».")
-    if user.availability_mode_value == MODE_CUSTOM:
-        lines.append(
-            "🕓 Доступность: свои промежутки — "
-            + e(format_custom_availability(user.custom_windows))
-        )
+    slots = getattr(user, "slots", None)
+    if slots is not None:
+        if slots:
+            lines.append(f"🎯 Типы замен и окна по слотам ({len(slots)}):")
+            for idx, slot in enumerate(slots, 1):
+                lines.append(
+                    f"• {e(slot_label(slot, idx))}: {e(format_slot_summary(slot))}"
+                )
+        else:
+            lines.append(
+                "🎯 Типы замен и окна: слоты не настроены — заявки не обрабатываются"
+            )
+            lines.append("   Добавь слот в меню «🎯 Слоты поиска замен».")
     else:
-        lines.append("🕓 Доступность: 📅 по свободным часам из расписания Тетрики")
+        # Совместимость со старыми объектами без поля slots.
+        if user.availability_mode_value == MODE_CUSTOM:
+            lines.append(
+                "🕓 Доступность: свои промежутки — "
+                + e(format_custom_availability(user.custom_windows))
+            )
+        else:
+            lines.append("🕓 Доступность: 📅 по свободным часам из расписания Тетрики")
+        lines.append(
+            "🎯 Типы замен: "
+            + e(format_kind_filter(user.offer_kinds_list, user.offer_increased_only_value))
+        )
     lines.append(
         "🔔 Уведомления: "
         + ("📢 все сообщения" if user.notify_scope_value == "all" else "✅ только успешные замены")
-    )
-    lines.append(
-        "🎯 Типы замен: "
-        + e(format_kind_filter(user.offer_kinds_list, user.offer_increased_only_value))
     )
     lines.append(
         "🕘 Ежечасный отчёт: "

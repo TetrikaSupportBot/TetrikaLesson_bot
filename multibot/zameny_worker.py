@@ -33,6 +33,13 @@ import delivery_rules as rules
 from match_ksenia import ALLOWED_SUBJECTS
 from offer_kinds import decision_offer_kind_info, format_kind_filter
 from offer_parser import MSK
+from offer_slots import (
+    UserSlot,
+    format_slot_summary,
+    format_slots_summary,
+    slot_label,
+    slot_source_title,
+)
 
 from .availability_service import FreeByDay, UserFreeWindowsCache
 from .config import Settings
@@ -348,7 +355,10 @@ class OutboxNotifier:
             user_got = False
             if user is not None:
                 should_user = False
-                if always:
+                if not user.slots:
+                    # Пустой список слотов — заявки пользователю не подходят.
+                    should_user = False
+                elif always:
                     # Ксения и другие получатели «всех заявок»: без фильтра
                     # по предметам и доступности, включая excluded/unparsed.
                     # Но если заявка отсеяна пользовательским фильтром типов
@@ -429,6 +439,7 @@ class _WorkerZamenyBot(ZamenyBot):
         self.auto_reply = _auto_reply_value(user, self.worker_config)
         self.allowed_kinds = set(user.offer_kinds_list)
         self.increased_only = user.offer_increased_only_value
+        self.user_slots = list(user.slots)
 
     async def process_job(self, job: IncomingJob) -> Any:
         self._refresh_settings()
@@ -532,11 +543,26 @@ class UserZamenyWorker:
             log.exception("Не удалось записать аудит %s для %s", action, self.user_id)
 
     def _availability_text(self, bot: _WorkerZamenyBot) -> str:
+        slots = getattr(bot, "user_slots", None)
+        if slots is not None:
+            if not slots:
+                return "слоты не настроены (заявки не обрабатываются)"
+            return format_slots_summary(slots)
         if bot.availability_mode == "custom" and bot.custom_windows:
             from availability import format_custom_availability
 
             return "🕓 свои промежутки: " + format_custom_availability(bot.custom_windows)
         return "📅 по свободным часам из расписания Тетрики"
+
+    def _slots_lines(self, slots: Optional[list[UserSlot]]) -> Optional[list[str]]:
+        if slots is None:
+            return None
+        if not slots:
+            return ["• Слоты поиска замен: не настроены — заявки не обрабатываются"]
+        lines = [f"• Слоты поиска замен ({len(slots)}):"]
+        for idx, slot in enumerate(slots, 1):
+            lines.append(f"   – {slot_label(slot, idx)}: {format_slot_summary(slot)}")
+        return lines
 
     def _mode_text(self, bot: _WorkerZamenyBot) -> str:
         if bot.auto_reply:
@@ -547,19 +573,30 @@ class UserZamenyWorker:
         subjects_txt = format_subject_filter(bot.allowed_subjects_now())
         username = getattr(self.me, "username", "") or ""
         account_txt = display_name(self.me) + (f" (@{username})" if username else "")
-        return (
-            "🚀 Бот замен: мониторинг запущен\n"
-            f"• Аккаунт: {account_txt}\n"
-            f"• Чат: {self.settings.target_chat_id}, тема {self.config.topic_id}\n"
-            f"• {self._mode_text(bot)}\n"
-            f"• Отвечаю в группе на подходящие заявки ({subjects_txt})\n"
-            f"• Типы замен: {format_kind_filter(bot.allowed_kinds, bot.increased_only)}\n"
-            f"• Доступность: {self._availability_text(bot)}\n"
-            "• Учитываю запас ≥ 60 мин и бронирую взятые уроки\n"
-            f"• Тихие часы: {rules.quiet_hours_text()} (ночью не пишу и не отвечаю)\n"
-            f"• Отчёты по каждой заявке и heartbeat каждые "
-            f"{max(1, self.config.heartbeat_sec // 60)} мин — в @TetrikaLesson_bot"
+        slots_lines = self._slots_lines(getattr(bot, "user_slots", None))
+        lines = [
+            "🚀 Бот замен: мониторинг запущен",
+            f"• Аккаунт: {account_txt}",
+            f"• Чат: {self.settings.target_chat_id}, тема {self.config.topic_id}",
+            f"• {self._mode_text(bot)}",
+            f"• Отвечаю в группе на подходящие заявки ({subjects_txt})",
+        ]
+        if slots_lines is not None:
+            lines.extend(slots_lines)
+        else:
+            lines.append(
+                f"• Типы замен: {format_kind_filter(bot.allowed_kinds, bot.increased_only)}"
+            )
+            lines.append(f"• Доступность: {self._availability_text(bot)}")
+        lines.extend(
+            [
+                "• Учитываю запас ≥ 60 мин и бронирую взятые уроки",
+                f"• Тихие часы: {rules.quiet_hours_text()} (ночью не пишу и не отвечаю)",
+                f"• Отчёты по каждой заявке и heartbeat каждые "
+                f"{max(1, self.config.heartbeat_sec // 60)} мин — в @TetrikaLesson_bot",
+            ]
         )
+        return "\n".join(lines)
 
     async def _heartbeat_text(self, bot: _WorkerZamenyBot) -> str:
         now = datetime.now(MSK)
@@ -570,7 +607,15 @@ class UserZamenyWorker:
         refresh_error = health.get("refresh_error")
         updated = health.get("updated_at")
         age_min = (now - updated).total_seconds() / 60 if updated else None
-        custom_mode = bot.availability_mode == "custom" and bool(bot.custom_windows)
+        user_slots = getattr(bot, "user_slots", None)
+        if user_slots is not None:
+            custom_mode = bool(user_slots) and all(
+                s.source_value == "custom" for s in user_slots
+            )
+            if not user_slots:
+                problems.append("слоты поиска замен не настроены — заявки не обрабатываются")
+        else:
+            custom_mode = bot.availability_mode == "custom" and bool(bot.custom_windows)
         if not custom_mode:
             if refresh_error:
                 problems.append(f"Тетрика: {refresh_error}")
@@ -616,16 +661,20 @@ class UserZamenyWorker:
             lines.append("• Предметы: все 10 направлений")
         else:
             lines.append("• Предметы: " + format_subject_filter(allowed_now))
-        lines.append(
-            f"• Типы замен: {format_kind_filter(bot.allowed_kinds, bot.increased_only)}"
-        )
+        slots_lines = self._slots_lines(user_slots)
+        if slots_lines is not None:
+            lines.extend(slots_lines)
+        else:
+            lines.append(
+                f"• Типы замен: {format_kind_filter(bot.allowed_kinds, bot.increased_only)}"
+            )
+            lines.append(f"• Доступность: {self._availability_text(bot)}")
         hours_up = (now - bot.started_at).total_seconds() / 3600
         lines.append(
             f"• Всего с запуска ({hours_up:.1f} ч): заявок {bot.processed}, "
             f"ответов {bot.replies_sent}, ошибок {bot.reply_errors}"
         )
         lines.append(f"• Режим: {self._mode_text(bot)}")
-        lines.append(f"• Доступность: {self._availability_text(bot)}")
         lines.append(f"• Тихие часы: {rules.quiet_hours_text()}")
         return "\n".join(lines)
 
@@ -660,11 +709,11 @@ class UserZamenyWorker:
             "все 10" if subjects == set(ALLOWED_SUBJECTS) else str(len(subjects))
         )
         hours_up = (datetime.now(MSK) - bot.started_at).total_seconds() / 3600
+        slots_txt = format_slots_summary(user.slots) if user.slots else "слоты не настроены"
         return (
             f"• {account} · id {self.user_id}\n"
             f"   режим: {'автоответ' if bot.auto_reply else 'dry-run'}; "
-            f"доступность: {self._availability_text(bot)}; предметы: {subjects_txt}; "
-            f"типы замен: {format_kind_filter(user.offer_kinds_list, user.offer_increased_only_value)}\n"
+            f"предметы: {subjects_txt}; слоты: {slots_txt}\n"
             f"   заявок {bot.processed}, ответов {bot.replies_sent}, "
             f"ошибок {bot.reply_errors}; в работе {hours_up:.1f} ч; расписание: {schedule}\n"
             f"   уведомления: {'все сообщения' if user.notify_scope_value == 'all' else 'только успешные'}; "
@@ -805,6 +854,7 @@ class UserZamenyWorker:
                 availability_mode=user.availability_mode_value,
                 custom_windows=user.custom_windows,
                 subject_provider=self._subjects,
+                user_slots=list(user.slots),
                 now_provider=lambda: datetime.now(MSK),
             )
             self.bot = bot
