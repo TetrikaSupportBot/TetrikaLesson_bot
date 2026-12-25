@@ -11,15 +11,11 @@ from aiogram.types import (
 
 from availability import (
     MODE_CUSTOM,
-    MODE_SCHEDULE,
     format_custom_availability,
-    parse_custom_availability,
 )
 from offer_kinds import (
     FILTER_KINDS,
     KIND_LABELS,
-    KIND_ONE_TIME,
-    KIND_PERMANENT,
     format_kind_filter,
 )
 from offer_slots import (
@@ -92,7 +88,9 @@ def back_menu_kb() -> InlineKeyboardMarkup:
     return kb([btn("⬅️ В меню", "menu")])
 
 
-def main_menu_kb(user: Optional[User]) -> InlineKeyboardMarkup:
+def main_menu_kb(
+    user: Optional[User], *, is_admin: bool = False
+) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     has_tg = bool(user and user.has_telegram)
     has_tet = bool(user and user.has_tetrika)
@@ -105,6 +103,7 @@ def main_menu_kb(user: Optional[User]) -> InlineKeyboardMarkup:
         rows.append([btn("📊 Мой статус", "status")])
         rows.append([btn("📚 Отслеживаемые предметы", "subjects_menu")])
         rows.append([btn("🎯 Слоты поиска замен", "slots_menu")])
+        rows.append([btn("💬 Автоответ в группе", "reply_menu")])
         rows.append([btn("🔔 Что присылать", "notif_menu")])
         if user is not None and not user.bot_enabled_value:
             rows.append([btn("▶️ Включить бота", "bot_toggle")])
@@ -128,6 +127,9 @@ def main_menu_kb(user: Optional[User]) -> InlineKeyboardMarkup:
                 btn("📊 Мой статус", "status"),
             ]
         )
+
+    if is_admin:
+        rows.append([btn("🛠 Админ-панель", "admin_panel")])
 
     if has_tg or has_tet:
         rows.append([btn("🚫 Отключить / удалить данные", "disconnect_menu")])
@@ -198,7 +200,9 @@ def tetrika_cookie_kb() -> InlineKeyboardMarkup:
     )
 
 
-def status_kb(user: Optional[User]) -> InlineKeyboardMarkup:
+def status_kb(
+    user: Optional[User], *, is_admin: bool = False
+) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     if user and user.has_telegram:
         rows.append([btn("✅ Проверить Telegram", "check_tg")])
@@ -207,6 +211,7 @@ def status_kb(user: Optional[User]) -> InlineKeyboardMarkup:
     if user and (user.has_telegram or user.has_tetrika):
         rows.append([btn("📚 Отслеживаемые предметы", "subjects_menu")])
         rows.append([btn("🎯 Слоты поиска замен", "slots_menu")])
+        rows.append([btn("💬 Автоответ в группе", "reply_menu")])
         rows.append([btn("🔔 Что присылать", "notif_menu")])
     if user and user.has_telegram and user.has_tetrika:
         if user.bot_enabled_value:
@@ -217,6 +222,8 @@ def status_kb(user: Optional[User]) -> InlineKeyboardMarkup:
         rows.append([btn("🚀 Начать регистрацию", "flow_next")])
     elif user and not user.has_tetrika:
         rows.append([btn("▶️ Подключить Тетрику", "flow_next")])
+    if is_admin:
+        rows.append([btn("🛠 Админ-панель", "admin_panel")])
     rows.append([btn("⬅️ В меню", "menu")])
     return kb(*rows)
 
@@ -309,128 +316,86 @@ def notify_kb(user: Optional[User]) -> InlineKeyboardMarkup:
     else:
         rows.append([btn("🔕 Ежечасный отчёт: выключен", "notif_heartbeat:on")])
     rows.append([btn("🎯 Слоты поиска замен", "slots_menu")])
+    rows.append([btn("💬 Автоответ в группе", "reply_menu")])
     rows.append([btn("⬅️ В меню", "menu")])
     return kb(*rows)
 
 
 # ---------------------------------------------------------------------------
-# Типы замен: разовые/постоянные и только с повышенной выплатой
+# Автоответ в группе замен: включён / выключен (dry-run)
 # ---------------------------------------------------------------------------
 
 
-def kinds_menu_text(user: Optional[User]) -> str:
-    kinds = set(user.offer_kinds_list) if user else set(FILTER_KINDS)
-    increased_only = user.offer_increased_only_value if user else False
+def reply_menu_text(user: Optional[User]) -> str:
+    enabled = bool(user and user.auto_reply)
+    bot_on = bool(user and user.bot_enabled_value)
     lines = [
-        "🎯 <b>Типы замен</b>",
+        "💬 <b>Автоответ в группе замен</b>",
         "",
-        "Выбери, какие заявки присылать в этот чат и на какие бот может отвечать в группе:",
-        "• <b>Разовые</b> — разовая и срочная замена, доп. урок, установочный и вводный уроки.",
-        "• <b>Постоянные</b> — постоянная замена и новая группа.",
-        "• <b>💰 Только с повышенной выплатой</b> — дополнительный фильтр: оставить "
-        "только заявки с пометкой «повышенная выплата» или «повышенная ставка».",
+        "Если заявка подходит по предметам и хотя бы одному слоту, бот может ответить "
+        "в ветке замен от твоего имени, например:",
+        "«Могу взять: 19.12 13:00–14:00, Roblox Lua_384».",
         "",
-        "Сейчас: "
-        + (
-            "✅ " + e("разовые, постоянные") if kinds == set(FILTER_KINDS)
-            else ("✅ разовые" if KIND_ONE_TIME in kinds and KIND_PERMANENT not in kinds
-                  else ("✅ постоянные" if KIND_PERMANENT in kinds and KIND_ONE_TIME not in kinds
-                        else "⬜ типы выключены"))
-        )
-        + "; выплата: "
-        + ("💰 только повышенная" if increased_only else "любая"),
+        "• В тихие часы 22:00–08:00 МСК автоответ не отправляется.",
+        "• Кнопка «⏸ Выключить бота» останавливает и мониторинг, и автоответ.",
+        "• Если автоответ выключен, бот продолжает следить за заявками и присылать "
+        "уведомления в этот чат — в группу он не пишет.",
         "",
-        "Если оба типа выключены, уведомления о заявках не приходят и автоответ в группу "
-        "не срабатывает. Настройка применяется к новым заявкам. Эта команда меняет "
-        "первый слот; отдельные типы замен для каждого слота — в «🎯 Слоты поиска замен»."
     ]
+    if enabled:
+        lines.append("Сейчас: ✅ автоответ в группе включён.")
+    else:
+        lines.append("Сейчас: ⬜ автоответ выключен — только уведомления в этот чат.")
+    if enabled and not bot_on:
+        lines.append(
+            "⚠️ Бот сейчас выключен кнопкой «⏸ Выключить бота» — после включения "
+            "автоответ заработает снова."
+        )
     return "\n".join(lines)
 
 
-def kinds_kb(user: Optional[User]) -> InlineKeyboardMarkup:
-    chosen = set(user.offer_kinds_list) if user else set(FILTER_KINDS)
-    increased_only = user.offer_increased_only_value if user else False
+def reply_kb(user: Optional[User]) -> InlineKeyboardMarkup:
+    enabled = bool(user and user.auto_reply)
     rows: list[list[InlineKeyboardButton]] = []
-    type_buttons: list[InlineKeyboardButton] = []
-    for kind in FILTER_KINDS:
-        mark = "✅" if kind in chosen else "⬜"
-        type_buttons.append(btn(f"{mark} {KIND_LABELS[kind]}", f"kinds_toggle:{kind}"))
-    rows.append(type_buttons)
-    rate_mark = "✅" if increased_only else "⬜"
-    rows.append(
+    if enabled:
+        rows.append([btn("✅ Автоответ включён — выключить", "auto_reply:off")])
+    else:
+        rows.append([btn("⬜ Автоответ выключен — включить", "auto_reply:on")])
+    rows.append([btn("🔔 Что присылать", "notif_menu")])
+    rows.append([btn("⬅️ В меню", "menu")])
+    return kb(*rows)
+
+
+# ---------------------------------------------------------------------------
+# Админ-панель: статистика, воркеры и аудит без команд
+# ---------------------------------------------------------------------------
+
+ADMIN_PANEL_TEXT = (
+    "🛠 <b>Админ-панель</b>\n\n"
+    "Служебные разделы только для администраторов:\n"
+    "• 📊 <b>Статистика</b> — пользователи, аккаунты, слоты и очередь уведомлений.\n"
+    "• 👥 <b>Активные воркеры</b> — сводка по запущенным мониторингам замен.\n"
+    "• 🧾 <b>Журнал действий</b> — последние 20 записей аудита.\n\n"
+    "Кнопка видна только тем, кто указан в <code>MULTIBOT_ADMIN_IDS</code>."
+)
+
+
+def admin_panel_kb() -> InlineKeyboardMarkup:
+    return kb(
+        [btn("📊 Статистика", "admin_stats")],
+        [btn("👥 Активные воркеры", "admin_workers")],
+        [btn("🧾 Журнал действий", "admin_audit")],
+        [btn("⬅️ В меню", "menu")],
+    )
+
+
+def admin_back_kb() -> InlineKeyboardMarkup:
+    return kb(
         [
-            btn(
-                f"{rate_mark} 💰 Только с повышенной выплатой",
-                "kinds_rate:off" if increased_only else "kinds_rate:on",
-            )
+            btn("⬅️ В админ-панель", "admin_panel"),
+            btn("🏠 В меню", "menu"),
         ]
     )
-    rows.append([btn("⬅️ В меню", "menu")])
-    return kb(*rows)
-
-
-# ---------------------------------------------------------------------------
-# Режим доступности: расписание Тетрики или свои промежутки
-# ---------------------------------------------------------------------------
-
-
-def availability_menu_text(user: Optional[User]) -> str:
-    mode = user.availability_mode_value if user else MODE_SCHEDULE
-    windows = user.custom_windows if user else {}
-    lines = [
-        "🕓 <b>Когда искать замены</b>",
-        "",
-        "Выбери, в какое время присылать заявки из чата замен:",
-        "• 📅 <b>По свободным часам из расписания Тетрики</b> — только заявки, которые "
-        "целиком помещаются в твои свободные окна по календарю Тетрики (урок целиком в "
-        "окне, без наложений, запас до начала ≥ 60 минут).",
-        "• 🕓 <b>Свои промежутки по дням и часам</b> — только заявки, которые целиком "
-        "попадают в промежутки, заданные тобой вручную (например, "
-        "<code>пн 16:00-20:00; сб 10:00-15:00</code>).",
-        "",
-    ]
-    if mode == MODE_CUSTOM:
-        lines.append(
-            "Сейчас: 🕓 свои промежутки — "
-            + e(format_custom_availability(windows))
-        )
-    else:
-        lines.append("Сейчас: 📅 по свободным часам из расписания Тетрики")
-    lines.append("")
-    lines.append(
-        "Режим применяется к новым уведомлениям. Эта команда меняет первый слот; "
-        "несколько слотов и отдельные типы замен настраиваются в «🎯 Слоты поиска замен»."
-    )
-    return "\n".join(lines)
-
-
-def availability_kb(user: Optional[User]) -> InlineKeyboardMarkup:
-    mode = user.availability_mode_value if user else MODE_SCHEDULE
-    windows = user.custom_windows if user else {}
-    rows: list[list[InlineKeyboardButton]] = []
-    if mode == MODE_SCHEDULE:
-        rows.append([btn("📅 По расписанию Тетрики ✅", "avail_mode:schedule")])
-    else:
-        rows.append([btn("📅 По расписанию Тетрики", "avail_mode:schedule")])
-    if windows:
-        if mode == MODE_CUSTOM:
-            rows.append([btn("🕓 Свои промежутки ✅", "avail_mode:custom")])
-        else:
-            rows.append([btn("🕓 Свои промежутки", "avail_mode:custom")])
-        rows.append(
-            [
-                btn("✏️ Изменить промежутки", "avail_edit"),
-                btn("🗑 Очистить", "avail_clear"),
-            ]
-        )
-    else:
-        rows.append([btn("🕓 Задать свои промежутки", "avail_edit")])
-    rows.append([btn("⬅️ Назад", "subjects_menu")])
-    return kb(*rows)
-
-
-def avail_cancel_kb() -> InlineKeyboardMarkup:
-    return kb([btn("❌ Отменить ввод", "avail_cancel")])
 
 
 # ---------------------------------------------------------------------------
@@ -694,6 +659,10 @@ def status_text(user: Optional[User]) -> str:
     lines.append(
         "🕘 Ежечасный отчёт: "
         + ("включён" if user.notify_heartbeat_enabled else "выключен")
+    )
+    lines.append(
+        "💬 Автоответ в группе: "
+        + ("✅ включён" if user.auto_reply else "⬜ выключен (только уведомления)")
     )
     return "\n".join(lines)
 

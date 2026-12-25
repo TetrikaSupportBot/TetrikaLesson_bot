@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import Command
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery
 
 from .db import Database
 from .ui import NO_PREVIEW, ensure_user, notify_kb, notify_menu_text
@@ -30,16 +29,6 @@ async def _show_notify(callback: CallbackQuery, user, *, edit: bool) -> None:
     await callback.message.answer(
         text,
         reply_markup=markup,
-        link_preview_options=NO_PREVIEW,
-    )
-
-
-@router.message(Command("notifications"))
-async def cmd_notifications(message: Message, db: Database) -> None:
-    user = ensure_user(message.from_user, db)
-    await message.answer(
-        notify_menu_text(user),
-        reply_markup=notify_kb(user),
         link_preview_options=NO_PREVIEW,
     )
 

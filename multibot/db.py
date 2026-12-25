@@ -1018,7 +1018,7 @@ class Database:
             self._conn.commit()
 
     def recent_audit(self, limit: int = 20) -> list[dict[str, Any]]:
-        """Последние записи аудита (для /audit администратора)."""
+        """Последние записи аудита (для кнопки «Журнал действий» в админ-панели)."""
         with self._lock:
             rows = self._conn.execute(
                 """

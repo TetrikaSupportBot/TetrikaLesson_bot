@@ -28,11 +28,13 @@ from multibot.subjects import (  # noqa: E402
     parse_tracked_subjects,
 )
 from multibot.ui import (  # noqa: E402
-    availability_kb,
-    availability_menu_text,
-    kinds_kb,
-    kinds_menu_text,
+    ADMIN_PANEL_TEXT,
+    admin_back_kb,
+    admin_panel_kb,
     main_menu_kb,
+    reply_kb,
+    reply_menu_text,
+    status_kb,
     status_text,
     subjects_kb,
     subjects_menu_text,
@@ -334,7 +336,23 @@ assert "subj_toggle:0" in all_cb and "subjects_all" in all_cb and "subjects_none
 assert "slots_menu" in all_cb
 assert len([b for row in kb.inline_keyboard for b in row if b.callback_data.startswith("subj_toggle:")]) == 10
 menu_cb = [b.callback_data for row in main_menu_kb(u201).inline_keyboard for b in row]
-assert "subjects_menu" in menu_cb and "slots_menu" in menu_cb, menu_cb
+assert (
+    "subjects_menu" in menu_cb
+    and "slots_menu" in menu_cb
+    and "reply_menu" in menu_cb
+    and "notif_menu" in menu_cb
+    and "admin_panel" not in menu_cb
+), menu_cb
+menu_cb_admin = [
+    b.callback_data for row in main_menu_kb(u201, is_admin=True).inline_keyboard for b in row
+]
+assert "admin_panel" in menu_cb_admin, menu_cb_admin
+status_cb = [b.callback_data for row in status_kb(u201).inline_keyboard for b in row]
+assert "reply_menu" in status_cb and "admin_panel" not in status_cb, status_cb
+status_cb_admin = [
+    b.callback_data for row in status_kb(u201, is_admin=True).inline_keyboard for b in row
+]
+assert "admin_panel" in status_cb_admin, status_cb_admin
 
 sm = subjects_menu_text(u201)
 assert "Scratch 1-2 класс" in sm and "Scratch 3-4 класс" not in sm, sm
@@ -356,55 +374,14 @@ for name in ALLOWED_SUBJECTS:
     assert name in st202, (name, st202)
 
 u205 = db.get_user(205)
-u205 = db.get_user(205)
-# 205 переведён в ВТ 10-12, проверим custom-тексты на пользователе с ПН 16-20
-db.set_custom_availability(205, '{"1":[["16:00","20:00"]]}', mode="custom")
-u205 = db.get_user(205)
-assert u205.availability_mode_value == "custom"
-at = availability_menu_text(u205)
-assert "свои промежутки — пн 16:00–20:00" in at, at
-assert "По свободным часам из расписания Тетрики" in at, at
-akb = availability_kb(u205)
-acb = [b.callback_data for row in akb.inline_keyboard for b in row]
-assert all(len(c.encode()) <= 64 for c in acb), acb
-assert "avail_mode:schedule" in acb and "avail_mode:custom" in acb
-assert "avail_edit" in acb and "avail_clear" in acb
-assert "свои промежутки — пн 16:00–20:00" in status_text(u205), status_text(u205)
-
-a_sched = availability_kb(u201)
-ascb = [b.callback_data for row in a_sched.inline_keyboard for b in row]
-assert "avail_mode:schedule" in ascb and "avail_edit" in ascb and "avail_clear" not in ascb, ascb
-assert "по свободным часам" in availability_menu_text(u201)
-
-# типы замен: клавиатура, тексты, статус (управление — в слотах)
-assert "slots_menu" in menu_cb
-kcb = [b.callback_data for row in kinds_kb(u201).inline_keyboard for b in row]
-assert "kinds_toggle:one_time" in kcb and "kinds_toggle:permanent" in kcb
-assert "kinds_rate:on" in kcb and all(len(c.encode()) <= 64 for c in kcb), kcb
-assert "Разовые" in kinds_menu_text(u201) and "Постоянные" in kinds_menu_text(u201)
-assert "Типы замен" in status_text(u201)
-db.set_offer_kinds(201, ["permanent"])
-u201_perm = db.get_user(201)
-kcb_perm = [b.callback_data for row in kinds_kb(u201_perm).inline_keyboard for b in row]
-assert "kinds_toggle:one_time" in kcb_perm and "kinds_toggle:permanent" in kcb_perm
-perm_txt = kinds_menu_text(u201_perm)
-assert "✅ постоянные" in perm_txt, perm_txt
-assert "только постоянные" in status_text(u201_perm), status_text(u201_perm)
-db.set_offer_increased_only(201, True)
-u201_inc = db.get_user(201)
-inc_cb = [b.callback_data for row in kinds_kb(u201_inc).inline_keyboard for b in row]
-assert "kinds_rate:off" in inc_cb and "только повышенная" in kinds_menu_text(u201_inc)
-assert "только с повышенной выплатой" in status_text(u201_inc)
-db.set_offer_kinds(201, ["one_time", "permanent"])
-db.set_offer_increased_only(201, False)
-u201 = db.get_user(201)
+assert "свои промежутки — вт 10:00–12:00" in status_text(u205), status_text(u205)
 print("ui OK")
 
-# 4b) kinds flow: переключатели типов и повышенной выплаты + аудит
-from multibot.kinds_flow import (  # noqa: E402
-    cb_kinds_rate,
-    cb_kinds_toggle,
-    router as kinds_router,
+# 4b) автоответ в группе: меню и переключатель кнопкой + аудит
+from multibot.reply_flow import (  # noqa: E402
+    cb_auto_reply,
+    cb_reply_menu,
+    router as reply_router,
 )
 
 
@@ -421,9 +398,9 @@ class FakeCbMessage:
 
 
 class FakeCallback:
-    def __init__(self, data):
+    def __init__(self, data, uid=302):
         self.data = data
-        self.from_user = SimpleNamespace(id=302, username="u302", first_name="U")
+        self.from_user = SimpleNamespace(id=uid, username=f"u{uid}", first_name="U")
         self.message = FakeCbMessage()
         self.answers = []
 
@@ -431,90 +408,113 @@ class FakeCallback:
         self.answers.append((text, kw))
 
 
-cb_perm = FakeCallback("kinds_toggle:permanent")
-asyncio.run(cb_kinds_toggle(cb_perm, db))
+db.upsert_user(302, "u302", "U302")
 u302 = db.get_user(302)
-assert u302.offer_kinds_list == ["one_time"], u302.offer_kinds_list
-assert cb_perm.message.edits and "✅ разовые" in cb_perm.message.edits[-1][0]
-assert "Постоянные: выключены" in (cb_perm.answers[-1][0] or "")
+rkb = [b.callback_data for row in reply_kb(u302).inline_keyboard for b in row]
+assert "auto_reply:on" in rkb and "notif_menu" in rkb and "menu" in rkb, rkb
+assert "Автоответ в группе" in reply_menu_text(u302)
+assert "Автоответ в группе:" in status_text(u302)
+
+cb_rm = FakeCallback("reply_menu", uid=302)
+asyncio.run(cb_reply_menu(cb_rm, db))
+assert cb_rm.message.edits and "Автоответ в группе" in cb_rm.message.edits[-1][0]
+
+cb_on = FakeCallback("auto_reply:on", uid=302)
+asyncio.run(cb_auto_reply(cb_on, db))
+u302 = db.get_user(302)
+assert bool(u302.auto_reply) is True
+assert "включён" in cb_on.message.edits[-1][0]
 audit = db._conn.execute(
     "SELECT action, details FROM audit_log WHERE tg_user_id=302 ORDER BY id DESC LIMIT 1"
 ).fetchone()
-assert audit["action"] == "offer_kinds_updated" and audit["details"] == "one_time", dict(audit)
+assert audit["action"] == "auto_reply_updated" and audit["details"] == "on", dict(audit)
 
-cb_rate = FakeCallback("kinds_rate:on")
-asyncio.run(cb_kinds_rate(cb_rate, db))
+cb_off = FakeCallback("auto_reply:off", uid=302)
+asyncio.run(cb_auto_reply(cb_off, db))
 u302 = db.get_user(302)
-assert u302.offer_increased_only_value is True
-assert "только повышенная" in cb_rate.message.edits[-1][0]
+assert not u302.auto_reply
+assert "выключен" in cb_off.message.edits[-1][0]
 audit = db._conn.execute(
     "SELECT action, details FROM audit_log WHERE tg_user_id=302 ORDER BY id DESC LIMIT 1"
 ).fetchone()
-assert audit["action"] == "offer_increased_only_updated" and audit["details"] == "on", dict(audit)
+assert audit["action"] == "auto_reply_updated" and audit["details"] == "off", dict(audit)
+assert len(reply_router.observers["callback_query"].handlers) == 2
 
-cb_rate_off = FakeCallback("kinds_rate:off")
-asyncio.run(cb_kinds_rate(cb_rate_off, db))
-cb_back = FakeCallback("kinds_toggle:permanent")
-asyncio.run(cb_kinds_toggle(cb_back, db))
-u302 = db.get_user(302)
-assert u302.offer_kinds_list == ["one_time", "permanent"]
-assert u302.offer_increased_only_value is False
-assert len(kinds_router.observers["callback_query"].handlers) == 3
-print("kinds flow OK")
+cb_bad = FakeCallback("auto_reply:maybe", uid=302)
+asyncio.run(cb_auto_reply(cb_bad, db))
+assert cb_bad.answers and cb_bad.answers[-1][1].get("show_alert") is True
+assert not cb_bad.message.edits
+print("reply flow OK")
 
-# 5) availability flow: message handler parses text and saves custom windows
-from multibot.availability_flow import (  # noqa: E402
-    msg_custom_availability,
-    router as avail_router,
+# 4c) админ-панель кнопками: доступ только администратору
+from multibot.admin_flow import (  # noqa: E402
+    cb_admin_audit,
+    cb_admin_panel,
+    cb_admin_stats,
+    cb_admin_workers,
+    router as admin_router,
 )
 
+admin_settings = SimpleNamespace(admin_ids=(303,))
+db.upsert_user(303, "u303", "U303")
 
-class FakeFromUser:
-    id = 301
-    username = "u301"
-    first_name = "U"
+cb_denied = FakeCallback("admin_panel", uid=302)
+asyncio.run(cb_admin_panel(cb_denied, admin_settings))
+assert not cb_denied.message.edits
+assert cb_denied.answers and cb_denied.answers[-1][1].get("show_alert") is True
+
+cb_panel = FakeCallback("admin_panel", uid=303)
+asyncio.run(cb_admin_panel(cb_panel, admin_settings))
+assert cb_panel.message.edits and "Админ-панель" in cb_panel.message.edits[-1][0]
+panel_cb = [b.callback_data for row in admin_panel_kb().inline_keyboard for b in row]
+assert panel_cb == ["admin_stats", "admin_workers", "admin_audit", "menu"], panel_cb
+back_cb = [b.callback_data for row in admin_back_kb().inline_keyboard for b in row]
+assert back_cb == ["admin_panel", "menu"], back_cb
+
+cb_stats = FakeCallback("admin_stats", uid=303)
+asyncio.run(cb_admin_stats(cb_stats, admin_settings, db))
+assert cb_stats.message.edits and "Статистика онбординга" in cb_stats.message.edits[-1][0]
+assert "Слотов поиска замен:" in cb_stats.message.edits[-1][0]
+
+cb_audit = FakeCallback("admin_audit", uid=303)
+asyncio.run(cb_admin_audit(cb_audit, admin_settings, db))
+assert cb_audit.message.edits and "auto_reply_updated" in cb_audit.message.edits[-1][0]
 
 
-class FakeState:
-    cleared = False
-
-    async def clear(self):
-        self.cleared = True
+class FakeZamenyManager:
+    async def build_digest(self):
+        return "DIGEST", {"users": 1}
 
 
-class FakeMessage:
-    def __init__(self, text):
-        self.from_user = FakeFromUser()
-        self.text = text
-        self.answers = []
+cb_workers = FakeCallback("admin_workers", uid=303)
+asyncio.run(cb_admin_workers(cb_workers, admin_settings, FakeZamenyManager()))
+assert cb_workers.message.answers and "DIGEST" in cb_workers.message.answers[-1][0]
 
-    async def answer(self, text, **kw):
-        self.answers.append((text, kw))
+cb_workers_denied = FakeCallback("admin_workers", uid=302)
+asyncio.run(cb_admin_workers(cb_workers_denied, admin_settings, FakeZamenyManager()))
+assert not cb_workers_denied.message.answers
+assert cb_workers_denied.answers and cb_workers_denied.answers[-1][1].get("show_alert") is True
+assert len(admin_router.observers["callback_query"].handlers) == 4
+print("admin flow OK")
 
+# 4d) только /start; legacy-команды и модули удалены
+from multibot.main import bot_commands  # noqa: E402
+from multibot import handlers as handlers_mod  # noqa: E402
+from multibot import texts as texts_mod  # noqa: E402
 
-st_fsm = FakeState()
-m_ok = FakeMessage("пн 16:00-20:00; сб 10:00-15:00")
-asyncio.run(msg_custom_availability(m_ok, st_fsm, db))
-assert st_fsm.cleared and m_ok.answers, m_ok.answers
-u301 = db.get_user(301)
-assert u301.availability_mode_value == "custom", u301.availability_mode
-assert u301.custom_windows == {1: [(960, 1200)], 6: [(600, 900)]}, u301.custom_windows
-assert "Промежутки сохранены" in m_ok.answers[0][0]
-audit = db._conn.execute(
-    "SELECT action, details FROM audit_log WHERE tg_user_id=301 ORDER BY id DESC LIMIT 1"
-).fetchone()
-assert audit["action"] == "availability_updated" and "пн 16:00–20:00" in audit["details"], dict(audit)
-
-st_bad = FakeState()
-m_bad = FakeMessage("пн 99:00-20:00")
-asyncio.run(msg_custom_availability(m_bad, st_bad, db))
-assert "Не получилось разобрать" in m_bad.answers[0][0], m_bad.answers
-assert not st_bad.cleared
-assert db.get_user(301).custom_windows == {1: [(960, 1200)], 6: [(600, 900)]}
-callbacks = [h.callback_data for h in avail_router.observers["callback_query"].handlers if hasattr(h, "callback_data")]
-observers = len(avail_router.observers["callback_query"].handlers)
-assert observers >= 5, observers
-print("availability flow OK")
+assert [c.command for c in bot_commands()] == ["start"], bot_commands()
+for name in ("cmd_help", "cmd_cancel", "cmd_stats", "cmd_workers", "cmd_audit"):
+    assert not hasattr(handlers_mod, name), name
+for name in ("availability_flow", "kinds_flow"):
+    assert not (ROOT / "multibot" / f"{name}.py").exists(), name
+assert "/start" in texts_mod.HELP_TEXT and "🛠 Админ-панель" in texts_mod.HELP_TEXT
+assert "💬 Автоответ в группе" in texts_mod.HELP_TEXT
+for gone in ("/help", "/cancel", "/slots", "/subjects", "/availability", "/notifications", "/kinds", "/stats", "/workers", "/audit"):
+    assert gone not in texts_mod.HELP_TEXT, gone
+for gone in ("/slots", "/availability", "/kinds", "/notifications"):
+    assert gone not in texts_mod.STEP2_OK, gone
+assert "Автоответ в группе" in texts_mod.STEP2_OK
+print("commands/UI cleanup OK")
 
 # 6) zameny_bot: custom mode evaluation (CustomFreeDays) + packages/lead
 text_pkg = (

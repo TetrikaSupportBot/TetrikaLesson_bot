@@ -851,7 +851,6 @@ from multibot.slots_flow import (  # noqa: E402
     cb_slot_src,
     cb_slot_title,
     cb_slots_menu,
-    cmd_slots,
     msg_slot_custom,
     msg_slot_title,
 )
@@ -926,17 +925,7 @@ assert "slots_menu" in [
     b.callback_data for row in main_menu_kb(u840).inline_keyboard for b in row
 ]
 
-# команда /slots
-cmd_msg = FakeMessage("/slots")
-asyncio.run(cmd_slots(cmd_msg, db))
-assert cmd_msg.answers and "Слоты поиска замен" in cmd_msg.answers[-1][0]
-assert "slot_add" in [
-    b.callback_data
-    for row in cmd_msg.answers[-1][1]["reply_markup"].inline_keyboard
-    for b in row
-]
-
-# cb_slots_menu: список, состояние очищается
+# меню слотов открывается кнопкой (отдельной команды /slots больше нет)
 state = FakeState()
 state.state = ConnectStates.waiting_slot_title
 cb = FakeCallback("slots_menu", uid=U840)

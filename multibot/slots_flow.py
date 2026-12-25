@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import Command, StateFilter
+from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
@@ -141,16 +141,6 @@ async def _slot_from_callback(
     if slot is None:
         await callback.answer("Слот не найден", show_alert=True)
     return user.tg_user_id, slot
-
-
-@router.message(Command("slots"))
-async def cmd_slots(message: Message, db: Database) -> None:
-    user = ensure_user(message.from_user, db)
-    await message.answer(
-        slots_menu_text(user),
-        reply_markup=slots_kb(user),
-        link_preview_options=NO_PREVIEW,
-    )
 
 
 @router.callback_query(F.data == "slots_menu")

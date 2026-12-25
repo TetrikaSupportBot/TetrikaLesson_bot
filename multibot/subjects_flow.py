@@ -2,8 +2,7 @@ from __future__ import annotations
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import Command
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery
 
 from .db import Database
 from .subjects import ALLOWED_SUBJECTS
@@ -34,16 +33,6 @@ async def _show_subjects(callback: CallbackQuery, user, *, edit: bool) -> None:
     await callback.message.answer(
         text,
         reply_markup=markup,
-        link_preview_options=NO_PREVIEW,
-    )
-
-
-@router.message(Command("subjects"))
-async def cmd_subjects(message: Message, db: Database) -> None:
-    user = ensure_user(message.from_user, db)
-    await message.answer(
-        subjects_menu_text(user),
-        reply_markup=subjects_kb(user),
         link_preview_options=NO_PREVIEW,
     )
 

@@ -10,15 +10,18 @@ from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery
 
+from .config import Settings
 from .db import Database, User
 from .ui import NO_PREVIEW, ensure_user, main_menu_kb, status_text
 
 router = Router(name="power_flow")
 
 
-async def _show_main(callback: CallbackQuery, user: User) -> None:
+async def _show_main(
+    callback: CallbackQuery, user: User, *, is_admin: bool = False
+) -> None:
     text = "🏠 <b>Главное меню</b>\n\n" + status_text(user)
-    markup = main_menu_kb(user)
+    markup = main_menu_kb(user, is_admin=is_admin)
     try:
         await callback.message.edit_text(
             text,
@@ -37,7 +40,9 @@ async def _show_main(callback: CallbackQuery, user: User) -> None:
 
 
 @router.callback_query(F.data == "bot_toggle")
-async def cb_bot_toggle(callback: CallbackQuery, db: Database) -> None:
+async def cb_bot_toggle(
+    callback: CallbackQuery, db: Database, settings: Settings
+) -> None:
     user = ensure_user(callback.from_user, db)
     new_state = not user.bot_enabled_value
     db.set_bot_enabled(user.tg_user_id, new_state)
@@ -53,4 +58,8 @@ async def cb_bot_toggle(callback: CallbackQuery, db: Database) -> None:
     updated = db.get_user(user.tg_user_id)
     await callback.answer("Бот включён" if new_state else "Бот выключен")
     if updated is not None:
-        await _show_main(callback, updated)
+        await _show_main(
+            callback,
+            updated,
+            is_admin=callback.from_user.id in settings.admin_ids,
+        )

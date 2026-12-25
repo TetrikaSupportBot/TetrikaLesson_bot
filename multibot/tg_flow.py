@@ -218,7 +218,11 @@ async def _finish_login(
 
     if user is not None and user.has_tetrika:
         lines += ["", "Тетрика уже была подключена ранее — доступ остался на месте."]
-        await bot.send_message(chat_id, "\n".join(lines), reply_markup=main_menu_kb(user))
+        await bot.send_message(
+            chat_id,
+            "\n".join(lines),
+            reply_markup=main_menu_kb(user, is_admin=user_id in settings.admin_ids),
+        )
     else:
         await bot.send_message(chat_id, "\n".join(lines))
         await begin_tetrika(bot, chat_id, user_id, state, db)

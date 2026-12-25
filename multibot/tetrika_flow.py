@@ -353,7 +353,7 @@ async def msg_tetrika_code(
         return
     await message.answer(
         completion_text(updated),
-        reply_markup=main_menu_kb(updated),
+        reply_markup=main_menu_kb(updated, is_admin=user_id in settings.admin_ids),
         link_preview_options=NO_PREVIEW,
     )
 
@@ -450,6 +450,8 @@ async def msg_tetrika_cookie(
         return
     await message.answer(
         completion_text(updated),
-        reply_markup=main_menu_kb(updated),
+        reply_markup=main_menu_kb(
+            updated, is_admin=message.from_user.id in settings.admin_ids
+        ),
         link_preview_options=NO_PREVIEW,
     )
