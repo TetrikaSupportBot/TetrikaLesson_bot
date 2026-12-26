@@ -99,6 +99,19 @@ CREATE INDEX IF NOT EXISTS idx_notifications_pending
     ON notifications(status, next_attempt_at, id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_dedupe
     ON notifications(tg_user_id, dedupe_key) WHERE dedupe_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS reply_queue (
+    message_id INTEGER PRIMARY KEY,
+    tg_user_id INTEGER NOT NULL,
+    topic_id INTEGER,
+    status TEXT NOT NULL DEFAULT 'claimed',
+    reply_message_id INTEGER,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_reply_queue_user ON reply_queue(tg_user_id);
 """
 
 
@@ -998,6 +1011,80 @@ class Database:
             )
             self._conn.commit()
             return int(cur.rowcount or 0)
+
+    # ------------------- очередь автоответов на заявки ------------------
+    # Одна заявка — один ответ: первый подходящий педагог по очереди
+    # приоритетов атомарно занимает её в таблице reply_queue.
+
+    def claim_reply_slot(
+        self, message_id: int, tg_user_id: int, topic_id: Optional[int] = None
+    ) -> tuple[bool, Optional[int]]:
+        """Атомарно резервирует ответ на заявку за пользователем.
+
+        Возвращает (True, None), если резерв создан этим вызовом, иначе
+        (False, tg_user_id уже занявшего ответ) — либо (False, None) при гонке.
+        """
+        now = _now()
+        mid = int(message_id)
+        uid = int(tg_user_id)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT tg_user_id FROM reply_queue WHERE message_id = ?", (mid,)
+            ).fetchone()
+            if row is not None:
+                return False, int(row["tg_user_id"])
+            cur = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO reply_queue
+                    (message_id, tg_user_id, topic_id, status, created_at, updated_at)
+                VALUES (?, ?, ?, 'claimed', ?, ?)
+                """,
+                (mid, uid, topic_id, now, now),
+            )
+            self._conn.commit()
+            if cur.rowcount > 0:
+                return True, None
+            row = self._conn.execute(
+                "SELECT tg_user_id FROM reply_queue WHERE message_id = ?", (mid,)
+            ).fetchone()
+        return False, (int(row["tg_user_id"]) if row is not None else None)
+
+    def get_reply_slot(self, message_id: int) -> Optional[dict[str, Any]]:
+        """Кто уже занял/получил автоответ по заявке (или None)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM reply_queue WHERE message_id = ?", (int(message_id),)
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def finish_reply_slot(
+        self,
+        message_id: int,
+        tg_user_id: int,
+        *,
+        status: str,
+        reply_message_id: Optional[int] = None,
+        error: Optional[str] = None,
+    ) -> None:
+        """Фиксирует итог отправки ответа победителем очереди."""
+        clean_status = str(status or "claimed")[:20]
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE reply_queue
+                SET status = ?, reply_message_id = ?, error = ?, updated_at = ?
+                WHERE message_id = ? AND tg_user_id = ?
+                """,
+                (
+                    clean_status,
+                    reply_message_id,
+                    (error[:500] if error else None),
+                    _now(),
+                    int(message_id),
+                    int(tg_user_id),
+                ),
+            )
+            self._conn.commit()
 
     def defer_notification(
         self,

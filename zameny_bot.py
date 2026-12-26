@@ -378,6 +378,7 @@ class OfferDecision:
     report_send_ms: Optional[float] = None
     report_text: str = ""
     auto_reply: bool = False
+    reply_attempted: bool = False
     reply_text: Optional[str] = None
     reply_sent: bool = False
     reply_message_id: Optional[int] = None
@@ -1195,6 +1196,80 @@ class IncomingJob:
     allow_reply: bool = True  # False для догона после рестарта: не отвечаем автоматически
 
 
+def message_topic(message: Any) -> Optional[int]:
+    """Тема (id корневого сообщения) для сообщения с reply_to или None."""
+    rt = getattr(message, "reply_to", None)
+    if rt is None:
+        return None
+    return getattr(rt, "reply_to_top_id", None) or getattr(rt, "reply_to_msg_id", None)
+
+
+def message_reply_to(message: Any, topic: int) -> Optional[int]:
+    """На какое сообщение ответит бот в теме topic (для reply_to заявки)."""
+    rt = getattr(message, "reply_to", None)
+    if rt is None:
+        return None
+    top = getattr(rt, "reply_to_top_id", None)
+    mid = getattr(rt, "reply_to_msg_id", None)
+    if top == topic and mid != topic:
+        return mid
+    return topic if mid == topic else mid
+
+
+def make_incoming_job(
+    event: Any,
+    *,
+    chat_id: int,
+    topics: Iterable[int],
+    indiv_topic_id: Optional[int] = None,
+    staff_ids: Optional[Iterable[int]] = None,
+) -> Optional[IncomingJob]:
+    """Быстро проверяет событие Telegram и превращает его в IncomingJob.
+
+    None — событие не относится к отслеживаемым темам замен (или исходящее,
+    или пустое, или в основной теме пишет не сотрудник из staff_ids).
+    """
+    if getattr(event, "out", False):
+        return None
+    if getattr(event, "chat_id", None) != chat_id:
+        return None
+    message = getattr(event, "message", None)
+    if message is None:
+        return None
+    topic = message_topic(message)
+    topic_set = {int(t) for t in topics if t is not None}
+    if topic is None or int(topic) not in topic_set:
+        return None
+    is_indiv_topic = (
+        indiv_topic_id is not None and int(topic) == int(indiv_topic_id)
+    )
+    staff = tuple(STAFF_IDS if staff_ids is None else staff_ids)
+    sender_id = getattr(event, "sender_id", None)
+    if not is_indiv_topic and staff and sender_id not in staff:
+        return None
+    text = (getattr(event, "raw_text", None) or "").strip()
+    if not text:
+        return None
+    handler_wall = time.time()
+    handler_mono = time.perf_counter()
+    msg_date = getattr(message, "date", None) or datetime.now(timezone.utc)
+    if msg_date.tzinfo is None:
+        msg_date = msg_date.replace(tzinfo=timezone.utc)
+    delivery_lag_ms = max(0.0, (handler_wall - msg_date.timestamp()) * 1000)
+    return IncomingJob(
+        message_id=event.id,
+        chat_id=chat_id,
+        topic_id=int(topic),
+        sender_id=sender_id,
+        reply_to=message_reply_to(message, int(topic)),
+        text=text,
+        message_date=msg_date,
+        handler_wall=handler_wall,
+        handler_mono=handler_mono,
+        delivery_lag_ms=delivery_lag_ms,
+    )
+
+
 class MultibotNotifier:
     """Outbox для мультибота: пишет уведомления о заявках в его SQLite-БД.
 
@@ -1615,62 +1690,32 @@ class ZamenyBot:
         )
 
     def topic_of(self, event: events.NewMessage.Event) -> Optional[int]:
-        rt = getattr(event.message, "reply_to", None)
-        if rt is None:
-            return None
-        return getattr(rt, "reply_to_top_id", None) or getattr(rt, "reply_to_msg_id", None)
+        message = getattr(event, "message", None)
+        return message_topic(message) if message is not None else None
 
     def reply_to_id(
         self, event: events.NewMessage.Event, topic: Optional[int] = None
     ) -> Optional[int]:
-        rt = getattr(event.message, "reply_to", None)
-        if rt is None:
+        message = getattr(event, "message", None)
+        if message is None:
             return None
-        topic = self.topic_id if topic is None else topic
-        top = getattr(rt, "reply_to_top_id", None)
-        msg = getattr(rt, "reply_to_msg_id", None)
-        if top == topic and msg != topic:
-            return msg
-        return topic if msg == topic else msg
+        return message_reply_to(message, self.topic_id if topic is None else topic)
+
+    def build_job(self, event: events.NewMessage.Event) -> Optional[IncomingJob]:
+        """Проверяет событие по темам/отправителю и собирает IncomingJob."""
+        return make_incoming_job(
+            event,
+            chat_id=self.chat_id,
+            topics=self.topics,
+            indiv_topic_id=self.indiv_topic_id,
+        )
 
     async def on_new_message(self, event: events.NewMessage.Event) -> None:
         # Обработчик должен быть максимально быстрым: только дешёвые проверки и постановка в очередь.
         try:
-            if event.out:
+            job = self.build_job(event)
+            if job is None:
                 return
-            if event.chat_id != self.chat_id:
-                return
-            topic = self.topic_of(event)
-            if topic not in self.topics:
-                return
-            sender_id = event.sender_id
-            is_indiv_topic = (
-                self.indiv_topic_id is not None and topic == self.indiv_topic_id
-            )
-            # В теме индивидуальных занятий заявки публикуют преподаватели, не staff.
-            if not is_indiv_topic and STAFF_IDS and sender_id not in STAFF_IDS:
-                return
-            text = (event.raw_text or "").strip()
-            if not text:
-                return
-            handler_wall = time.time()
-            handler_mono = time.perf_counter()
-            msg_date = event.message.date
-            if msg_date.tzinfo is None:
-                msg_date = msg_date.replace(tzinfo=timezone.utc)
-            delivery_lag_ms = max(0.0, (handler_wall - msg_date.timestamp()) * 1000)
-            job = IncomingJob(
-                message_id=event.id,
-                chat_id=event.chat_id,
-                topic_id=topic,
-                sender_id=sender_id,
-                reply_to=self.reply_to_id(event, topic),
-                text=text,
-                message_date=msg_date,
-                handler_wall=handler_wall,
-                handler_mono=handler_mono,
-                delivery_lag_ms=delivery_lag_ms,
-            )
             self.queue.put_nowait(job)
         except Exception:  # noqa: BLE001
             log.exception("Ошибка в on_new_message")
@@ -1686,6 +1731,22 @@ class ZamenyBot:
                 log.exception("Ошибка обработки сообщения %s", job.message_id)
             finally:
                 self.queue.task_done()
+
+    async def _begin_reply(self, job: IncomingJob, d: OfferDecision) -> Optional[str]:
+        """Проверка перед отправкой ответа в группу. None — можно отвечать,
+        иначе строка-причина запрета. В мультиботе переопределяется очередью ответов."""
+        return None
+
+    async def _finish_reply(
+        self,
+        job: IncomingJob,
+        d: OfferDecision,
+        *,
+        reply_message_id: Optional[int] = None,
+        error: Optional[str] = None,
+    ) -> None:
+        """Вызывается после попытки отправки ответа (успех или ошибка)."""
+        return None
 
     async def process_job(self, job: IncomingJob) -> Optional[OfferDecision]:
         if await asyncio.to_thread(self.store.exists, job.message_id):
@@ -1750,27 +1811,44 @@ class ZamenyBot:
                 chosen = f"{self.reply_text}: {candidate.details}" if self.reply_with_details else self.reply_text
                 d.reply_text = chosen
                 d.draft_reply = chosen
-                t_reply0 = time.perf_counter()
-                try:
-                    reply_msg_id = await self._send_group_reply(job, chosen)
-                    d.reply_sent = True
-                    d.reply_message_id = reply_msg_id
-                    await asyncio.to_thread(
-                        self.store.add_reservations, job.message_id, candidate.intervals,
-                        candidate.subject, candidate.group_label,
-                    )
-                    self.replies_sent += 1
+                deny_reason = await self._begin_reply(job, d)
+                if deny_reason:
+                    d.reply_error = deny_reason
                     log.info(
-                        "ОТВЕТ В ГРУППУ #%s: %s (reply_msg_id=%s, интервалов=%s)",
-                        job.message_id, chosen, reply_msg_id, len(candidate.intervals),
+                        "Автоответ по #%s не отправлен: %s",
+                        job.message_id, deny_reason,
                     )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    d.reply_error = f"{type(exc).__name__}: {exc}"
-                    self.reply_errors += 1
-                    log.exception("Не удалось отправить ответ в группу по #%s", job.message_id)
-                d.reply_ms = (time.perf_counter() - t_reply0) * 1000
+                else:
+                    d.reply_attempted = True
+                    t_reply0 = time.perf_counter()
+                    try:
+                        reply_msg_id = await self._send_group_reply(job, chosen)
+                        d.reply_sent = True
+                        d.reply_message_id = reply_msg_id
+                        await asyncio.to_thread(
+                            self.store.add_reservations, job.message_id, candidate.intervals,
+                            candidate.subject, candidate.group_label,
+                        )
+                        self.replies_sent += 1
+                        log.info(
+                            "ОТВЕТ В ГРУППУ #%s: %s (reply_msg_id=%s, интервалов=%s)",
+                            job.message_id, chosen, reply_msg_id, len(candidate.intervals),
+                        )
+                        try:
+                            await self._finish_reply(job, d, reply_message_id=reply_msg_id)
+                        except Exception:  # noqa: BLE001
+                            log.exception("Не удалось зафиксировать ответ по #%s", job.message_id)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        d.reply_error = f"{type(exc).__name__}: {exc}"
+                        self.reply_errors += 1
+                        log.exception("Не удалось отправить ответ в группу по #%s", job.message_id)
+                        try:
+                            await self._finish_reply(job, d, error=d.reply_error)
+                        except Exception:  # noqa: BLE001
+                            log.exception("Не удалось зафиксировать ошибку ответа по #%s", job.message_id)
+                    d.reply_ms = (time.perf_counter() - t_reply0) * 1000
         d.delivery_lag_ms = job.delivery_lag_ms
         d.queue_ms = queue_ms
         # перерисовываем отчёт с учётом таймингов очереди/доставки и результата ответа

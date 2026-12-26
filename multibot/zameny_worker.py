@@ -25,7 +25,7 @@ import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from telethon import events
 
@@ -52,6 +52,7 @@ from zameny_bot import (  # корневой модуль рабочей лог�
     MultibotNotifier,
     ZamenyBot,
     format_subject_filter,
+    make_incoming_job,
 )
 
 log = logging.getLogger("multibot.zameny")
@@ -490,6 +491,25 @@ class _WorkerZamenyBot(ZamenyBot):
             # Тема индивидуальных занятий выключена пользователем.
             return None
         try:
+            existing_winner = await asyncio.to_thread(
+                self.db.get_reply_slot, job.message_id
+            )
+        except Exception:  # noqa: BLE001
+            log.exception(
+                "Не удалось проверить очередь ответов по #%s", job.message_id
+            )
+            existing_winner = None
+        if existing_winner is not None:
+            log.info(
+                "Заявка #%s уже обработана в очереди ответов (педагог %s, статус %s) — "
+                "пользователь %s не обрабатывает",
+                job.message_id,
+                existing_winner.get("tg_user_id"),
+                existing_winner.get("status"),
+                self.user_id,
+            )
+            return None
+        try:
             exists = await asyncio.to_thread(self.store.exists, job.message_id)
         except Exception:  # noqa: BLE001
             exists = False
@@ -499,6 +519,48 @@ class _WorkerZamenyBot(ZamenyBot):
             except Exception:  # noqa: BLE001
                 log.exception("Не удалось обновить расписание перед заявкой #%s", job.message_id)
         return await super().process_job(job)
+
+    async def _begin_reply(self, job: IncomingJob, d: Any) -> Optional[str]:
+        """Атомарно занимает ответ на заявку за этим пользователем в БД мультибота."""
+        try:
+            won, existing_user = await asyncio.to_thread(
+                self.db.claim_reply_slot, job.message_id, self.user_id, job.topic_id
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.exception(
+                "Не удалось занять ответ по #%s в очереди (пользователь %s)",
+                job.message_id, self.user_id,
+            )
+            return f"ошибка очереди ответов: {type(exc).__name__}: {exc}"
+        if won:
+            return None
+        if existing_user == self.user_id:
+            return "ответ по этой заявке уже был зарезервирован"
+        if existing_user is not None:
+            return f"заявку уже взял другой педагог в очереди (id {existing_user})"
+        return "заявку уже взял другой педагог в очереди"
+
+    async def _finish_reply(
+        self,
+        job: IncomingJob,
+        d: Any,
+        *,
+        reply_message_id: Optional[int] = None,
+        error: Optional[str] = None,
+    ) -> None:
+        try:
+            await asyncio.to_thread(
+                self.db.finish_reply_slot,
+                job.message_id,
+                self.user_id,
+                status="failed" if error else "sent",
+                reply_message_id=reply_message_id,
+                error=error,
+            )
+        except Exception:  # noqa: BLE001
+            log.exception(
+                "Не удалось сохранить итог очереди ответов по #%s", job.message_id
+            )
 
 
 class UserZamenyWorker:
@@ -512,6 +574,8 @@ class UserZamenyWorker:
         user_id: int,
         free_cache: UserFreeWindowsCache,
         config: WorkerConfig,
+        *,
+        event_sink: Optional[Callable[[Any], Any]] = None,
     ) -> None:
         self.settings = settings
         self.db = db
@@ -519,6 +583,7 @@ class UserZamenyWorker:
         self.user_id = int(user_id)
         self.free_cache = free_cache
         self.config = config
+        self.event_sink = event_sink
         self.client: Any = None
         self.me: Any = None
         self.store: Optional[BotStore] = None
@@ -930,7 +995,13 @@ class UserZamenyWorker:
 
             @client.on(events.NewMessage(chats=self.settings.target_chat_id))
             async def _handler(event: events.NewMessage.Event) -> None:
-                await bot.on_new_message(event)
+                if self.event_sink is not None:
+                    try:
+                        self.event_sink(event)
+                    except Exception:  # noqa: BLE001
+                        log.exception("Ошибка передачи сообщения в общую очередь ответов")
+                else:
+                    await bot.on_new_message(event)
 
             topics_txt = str(self.config.topic_id)
             if bot.indiv_topic_id is not None:
@@ -1064,9 +1135,155 @@ class ZamenyManager:
         self._session_enc: dict[int, str] = {}
         self._workers: dict[int, UserZamenyWorker] = {}
         self._stop = asyncio.Event()
+        self._dispatch_queue: asyncio.Queue[IncomingJob] = asyncio.Queue()
+        self._dispatch_task: Optional[asyncio.Task] = None
+        self._dispatch_seen: dict[int, float] = {}
 
     def stop(self) -> None:
         self._stop.set()
+
+    # ------------------------------------------------------------------
+    # Общая очередь обработки сообщений: одна заявка — один ответ
+    # ------------------------------------------------------------------
+
+    def _prune_dispatch_seen(self) -> None:
+        if len(self._dispatch_seen) <= 2000:
+            return
+        cutoff = time.monotonic() - 3600.0
+        for mid in [m for m, ts in self._dispatch_seen.items() if ts < cutoff]:
+            self._dispatch_seen.pop(mid, None)
+        while len(self._dispatch_seen) > 2000:
+            self._dispatch_seen.pop(next(iter(self._dispatch_seen)), None)
+
+    def submit_event(self, event: Any) -> Optional[IncomingJob]:
+        """Обработчик события любого воркера: строит job и ставит в общую очередь.
+
+        Повторные события того же сообщения от других воркеров отбрасываются.
+        """
+        topics = [self.config.topic_id]
+        if (
+            self.config.indiv_topic_id is not None
+            and self.config.indiv_topic_id != self.config.topic_id
+        ):
+            topics.append(self.config.indiv_topic_id)
+        job = make_incoming_job(
+            event,
+            chat_id=self.settings.target_chat_id,
+            topics=topics,
+            indiv_topic_id=self.config.indiv_topic_id,
+        )
+        if job is None:
+            return None
+        if job.message_id in self._dispatch_seen:
+            return None
+        self._dispatch_seen[job.message_id] = time.monotonic()
+        self._prune_dispatch_seen()
+        self._dispatch_queue.put_nowait(job)
+        self._ensure_dispatch_task()
+        return job
+
+    def _ensure_dispatch_task(self) -> None:
+        if self._dispatch_task is None or self._dispatch_task.done():
+            self._dispatch_task = asyncio.create_task(
+                self._dispatch_loop(), name="zameny-reply-dispatch"
+            )
+
+    async def _dispatch_loop(self) -> None:
+        while True:
+            job = await self._dispatch_queue.get()
+            try:
+                await self.dispatch_job(job)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                log.exception("Очередь ответов: ошибка обработки #%s", job.message_id)
+            finally:
+                self._dispatch_queue.task_done()
+
+    async def dispatch_job(self, job: IncomingJob) -> list[Any]:
+        """Проводит заявку по очереди ответов, пока кто-то не ответит.
+
+        Педагоги перебираются в порядке приоритета. Пользователь с выключенным
+        автоответом (dry-run) обрабатывает заявку для отчёта/уведомлений, но
+        не занимает её и не мешает следующему ответить. Как только первый
+        подходящий педагог с включённым автоответом занимает ответ, остальные
+        не обрабатывают заявку (ни автоответа, ни уведомлений).
+        """
+        try:
+            existing = await asyncio.to_thread(self.db.get_reply_slot, job.message_id)
+        except Exception:  # noqa: BLE001
+            log.exception("Очередь ответов: не удалось прочитать состояние #%s", job.message_id)
+            existing = None
+        if existing is not None:
+            log.info(
+                "Очередь ответов #%s уже закрыта педагогом %s — пропускаю",
+                job.message_id, existing.get("tg_user_id"),
+            )
+            return []
+
+        snapshot = list(self._workers.items())
+        active_ids = {
+            int(uid) for uid, worker in snapshot if getattr(worker, "bot", None) is not None
+        }
+        order = rules.reply_queue_user_ids(active_ids)
+        results: list[Any] = []
+        for uid in order:
+            if self._stop.is_set():
+                log.info(
+                    "Очередь ответов #%s: менеджер останавливается — оставшиеся пропущены",
+                    job.message_id,
+                )
+                break
+            worker = self._workers.get(uid)
+            bot = getattr(worker, "bot", None) if worker is not None else None
+            if bot is None:
+                continue
+            try:
+                user = await asyncio.to_thread(self.db.get_user, uid)
+            except Exception:  # noqa: BLE001
+                log.exception("Очередь ответов: не удалось прочитать пользователя %s", uid)
+                continue
+            if user is None or not user.bot_enabled_value:
+                continue
+            if (
+                self.config.indiv_topic_id is not None
+                and job.topic_id == self.config.indiv_topic_id
+                and not user.indiv_enabled_value
+            ):
+                continue
+            try:
+                existing = await asyncio.to_thread(self.db.get_reply_slot, job.message_id)
+            except Exception:  # noqa: BLE001
+                existing = None
+            if existing is not None:
+                break
+            try:
+                res = await bot.process_job(job)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                log.exception(
+                    "Очередь ответов: ошибка обработки #%s пользователем %s",
+                    job.message_id, uid,
+                )
+                res = None
+            if res is not None:
+                results.append(res)
+            try:
+                winner = await asyncio.to_thread(self.db.get_reply_slot, job.message_id)
+            except Exception:  # noqa: BLE001
+                log.exception("Очередь ответов: не удалось проверить победителя #%s", job.message_id)
+                winner = None
+            if winner is not None:
+                log.info(
+                    "Очередь ответов #%s: ответил педагог %s (статус %s, сообщение %s)",
+                    job.message_id,
+                    winner.get("tg_user_id"),
+                    winner.get("status"),
+                    winner.get("reply_message_id"),
+                )
+                break
+        return results
 
     async def _run_worker(self, user_id: int) -> None:
         delay = 5.0
@@ -1080,7 +1297,8 @@ class ZamenyManager:
                     )
                     return
                 worker = UserZamenyWorker(
-                    self.settings, self.db, self.box, user_id, self.free_cache, self.config
+                    self.settings, self.db, self.box, user_id, self.free_cache, self.config,
+                    event_sink=self.submit_event,
                 )
                 self._workers[user_id] = worker
                 try:
@@ -1256,5 +1474,12 @@ class ZamenyManager:
                 task.cancel()
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
+            if self._dispatch_task is not None:
+                self._dispatch_task.cancel()
+                try:
+                    await self._dispatch_task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
+                self._dispatch_task = None
             self._workers.clear()
             log.info("Мониторинг замен остановлен")

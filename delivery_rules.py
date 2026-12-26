@@ -7,7 +7,7 @@ from __future__ import annotations
 import os
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Iterable, Optional
 
 MSK = timezone(timedelta(hours=3))
 
@@ -45,25 +45,57 @@ def quiet_hours_text() -> str:
     return f"{QUIET_START_HOUR:02d}:00–{QUIET_END_HOUR:02d}:00 МСК"
 
 
+def _parse_id_list(raw: Optional[str]) -> list[int]:
+    """Разбирает список Telegram ID через запятую/пробелы, сохраняя порядок."""
+    if raw is None or not raw.strip():
+        return []
+    text = raw.strip().lower()
+    if text in {"none", "off", "нет", "выкл", "выкл.", "-", "0"}:
+        return []
+    out: list[int] = []
+    for part in re.split(r"[,;\s]+", raw):
+        part = part.strip()
+        if part.isdigit():
+            uid = int(part)
+            if uid not in out:
+                out.append(uid)
+    return out
+
+
+def always_notify_user_ids_ordered() -> list[int]:
+    """Telegram ID получателей «всех заявок» в порядке из env (без дублей)."""
+    return _parse_id_list(os.getenv("MULTIBOT_ALL_OFFERS_USER_IDS"))
+
+
 def always_notify_user_ids() -> set[int]:
     """Telegram ID получателей, которым уведомления идут по всем заявкам.
 
     Задаётся env MULTIBOT_ALL_OFFERS_USER_IDS (через запятую). Если не задан
     или равен none/off/нет — таких получателей нет.
     """
-    raw = os.getenv("MULTIBOT_ALL_OFFERS_USER_IDS")
-    if raw is None or not raw.strip():
-        return set()
-    text = raw.strip().lower()
-    if text in {"none", "off", "нет", "выкл", "выкл.", "-", "0"}:
-        return set()
-    out: set[int] = set()
-    for part in re.split(r"[,;\s]+", raw):
-        part = part.strip()
-        if part.isdigit():
-            out.add(int(part))
-    return out
+    return set(always_notify_user_ids_ordered())
 
 
 def is_always_notified_user(tg_user_id: int) -> bool:
     return int(tg_user_id) in always_notify_user_ids()
+
+
+def reply_queue_user_ids(active_user_ids: Iterable[int]) -> list[int]:
+    """Порядок очереди ответов на заявку среди активных педагогов.
+
+    1. Получатели «всех заявок» (первым — первый из MULTIBOT_ALL_OFFERS_USER_IDS,
+       то есть Ксения) — они всегда идут первыми.
+    2. Явный порядок остальных из MULTIBOT_REPLY_QUEUE_USER_IDS (если задан).
+    3. Остальные активные пользователи — по возрастанию Telegram ID.
+
+    В результат попадают только ID из active_user_ids.
+    """
+    active = {int(x) for x in active_user_ids}
+    ordered: list[int] = []
+    seen: set[int] = set()
+    explicit = _parse_id_list(os.getenv("MULTIBOT_REPLY_QUEUE_USER_IDS"))
+    for uid in [*always_notify_user_ids_ordered(), *explicit, *sorted(active)]:
+        if uid in active and uid not in seen:
+            seen.add(uid)
+            ordered.append(uid)
+    return ordered
