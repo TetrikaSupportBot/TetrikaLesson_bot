@@ -12,6 +12,7 @@ import os
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
+from itertools import product
 from typing import Optional
 
 MSK = timezone(timedelta(hours=3))
@@ -36,7 +37,19 @@ def _offer_root_topic() -> Optional[int]:
     return int(raw) if raw.isdigit() else None
 
 
+def _indiv_topic() -> Optional[int]:
+    raw = (
+        os.getenv("MULTIBOT_INDIV_TOPIC_ID")
+        or os.getenv("ZAMENY_INDIV_TOPIC_ID")
+        or ""
+    ).strip()
+    return int(raw) if raw.isdigit() else None
+
+
 OFFER_ROOT_TOPIC_ID = _offer_root_topic()
+# Вторая ветка — «Индивидуальные занятия»: заявки там публикуют преподаватели,
+# а не сотрудники, и разбор идёт по тем же правилам слотов.
+INDIV_TOPIC_ID = _indiv_topic()
 
 # Канонические названия предметов — как в сообщении Тетрики:
 #   «Визуальное программирование блочные языки» — Scratch 1-2 класс
@@ -162,8 +175,14 @@ SUBJECT_ALIASES: list[tuple[str, list[str]]] = [
 SHORT_SUBJECTS = {"мп": "Блоксели/Мастер программирования"}
 
 _AVOID = r"A-Za-zА-Яа-яЁё"
-_CLASS_RE = re.compile(r"(\d)\s*[-–—]\s*(\d)\s*-?\s*класс", re.IGNORECASE)
-_SCRATCH_34_RE = re.compile(r"(?<!\d)3\s*[-–—]\s*4(?:\s*класс)?(?!\d)", re.IGNORECASE)
+_CLASS_RE = re.compile(
+    r"(\d)\s*[-–—]\s*(\d)\s*(?:класс\w*|кл\.?)(?![A-Za-zА-Яа-яЁё])",
+    re.IGNORECASE,
+)
+_SCRATCH_34_RE = re.compile(
+    r"(?<!\d)3\s*[-–—]\s*4(?:\s*(?:класс\w*|кл\.?))?(?!\d)",
+    re.IGNORECASE,
+)
 
 
 def resolve_subject(subject: Optional[str], context: str = "") -> Optional[str]:
@@ -436,10 +455,20 @@ def extract_deadline(line: str) -> tuple[Optional[time], list[tuple[int, int]]]:
     low = line.lower()
     # «Ждем ответ до 19:00», «ответ до 18:30», «успеть до 19:00»
     pats = list(_DEADLINE_RES)
-    if re.search(r"(?i)(ответ|жд[её]м|жду|успе\w*|звоните|сообщи\w*)", low):
+    if re.search(r"(?i)(ответ|жд[её]м|жду|успе\w*|звоните|сообщи\w*|законч\w*|заверш\w*)", low):
         pats.append(re.compile(r"(?i)\bдо\s+(\d{1,2}):(\d{2})"))
     for pat in pats:
         for m in pat.finditer(line):
+            t = _mk_time(int(m.group(1)), int(m.group(2)))
+            if t and deadline is None:
+                deadline = t
+            spans.append((m.start(), m.end()))
+    # «до 19:00 закончить» / «закончить до 19:00» / «успеть до 19:00»
+    for rx in (
+        re.compile(r"(?i)до\s+(\d{1,2}):(\d{2})\s*(?:законч\w*|заверш\w*|усп\w*)"),
+        re.compile(r"(?i)(?:законч\w*|заверш\w*|усп\w*)\s+до\s+(\d{1,2}):(\d{2})"),
+    ):
+        for m in rx.finditer(line):
             t = _mk_time(int(m.group(1)), int(m.group(2)))
             if t and deadline is None:
                 deadline = t
@@ -537,7 +566,43 @@ def find_times(line: str, duration_hint: Optional[int] = None) -> tuple[list[Tim
 # ---------------------------------------------------------------------------
 
 _DURATION_RE = re.compile(r"(?<!\d)(\d{1,3})\s*мин(?:ут[аы]?|\.)?(?!\w)", re.IGNORECASE)
-_CLASS_RE = re.compile(r"(\d)\s*[-–—]\s*(\d)\s*класс", re.IGNORECASE)
+# Пакет индивидуальных/обычных уроков: «3 индива по 30 минут», «2 по 30 минут(1час)»,
+# «3 урока по 30 минут». Возвращает (количество, длительность одного урока).
+_PACKAGE_RES = (
+    re.compile(
+        r"(?<![\d:])(\d{1,2})\s*(?:индив\w*|урок\w*|занят\w*|"
+        r"индивидуальн\w*(?:\s+(?:урок\w*|занят\w*))?)\s*(?:(?:по|на)\s*)?(\d{1,3})\s*мин",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![\d:.])(\d{1,2})\s+по\s+(\d{1,3})\s*мин",
+        re.IGNORECASE,
+    ),
+)
+
+
+def find_package(line: str) -> Optional[tuple[int, int]]:
+    """Находит пакет «N индивов/уроков по M минут» -> (N, M)."""
+    for rx in _PACKAGE_RES:
+        for m in rx.finditer(line):
+            count, per = int(m.group(1)), int(m.group(2))
+            if 1 <= count <= 10 and 10 <= per <= 240:
+                return count, per
+    return None
+
+
+# Отдельное слово «индив»/«индива»/«индивов» (но не «индивидуальный урок»).
+_INDIV_WORD_RE = re.compile(
+    r"(?i)(?<![\wА-Яа-яЁё])индив(?:ов|а|ы|у|е|ом)?(?![\wА-Яа-яЁё])"
+)
+_ALT_WORD_RE = re.compile(
+    r"(?i)(?<![\wА-Яа-яЁё])(?:или|либо)(?![\wА-Яа-яЁё])"
+)
+_ONE_PER_DAY_RE = re.compile(
+    r"(?i)по\s+одному|\bв\s+день\b|каждый\s+день|ежедневно"
+)
+_ANY_TIME_RE = re.compile(r"(?i)люб\w+\s+время")
+
 _CODE_RE = re.compile(r"_\s*(\d{1,4})(?!\d)")
 _BARE_NUM_RE = re.compile(r"(?<![\wА-Яа-яЁё])(\d{2,4})(?!\d)(?!\s*мин)")
 _NEW_RE = re.compile(r"(?<![A-Za-zА-Яа-яЁё])(?:new|NEW|New)(?![A-Za-zА-Яа-яЁё])")
@@ -726,6 +791,7 @@ class Slot:
     theme: Optional[str] = None
     date_source: Optional[str] = None  # explicit | context | relative | weekday | inferred_today | None
     flexible: bool = False
+    option_id: Optional[str] = None  # одинаковый id — части одного варианта пакета
     warnings: list[str] = field(default_factory=list)
     raw: str = ""
 
@@ -750,6 +816,7 @@ class ParseResult:
     warnings: list[str] = field(default_factory=list)
     message_subject: Optional[str] = None
     message_kind: Optional[str] = None
+    is_indiv: bool = False
 
 
 @dataclass
@@ -760,6 +827,7 @@ class _PendingTime:
     kind: Optional[str] = None
     exact_date: Optional[date] = None
     ctx_dates: list[date] = field(default_factory=list)
+    package: Optional[tuple[int, int]] = None
 
 
 def _add_minutes(t: time, minutes: int) -> time:
@@ -783,6 +851,372 @@ def _role_from_line(line: str) -> Optional[str]:
     if re.search(r"установочн", low):
         return "установочный"
     return None
+
+
+def _dedupe_date_hits_by_date(hits: list[DateHit]) -> list[DateHit]:
+    seen: set[date] = set()
+    out: list[DateHit] = []
+    for h in sorted(hits, key=lambda x: x.start):
+        if h.date in seen:
+            continue
+        seen.add(h.date)
+        out.append(h)
+    return out
+
+
+def _dedupe_time_infos(times: list[TimeInfo]) -> list[TimeInfo]:
+    seen: set[tuple] = set()
+    out: list[TimeInfo] = []
+    for t in times:
+        key = (t.start, t.end, t.window)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(t)
+    return out
+
+
+def _indiv_trigger(norm: str) -> bool:
+    """Индивидуальная заявка: есть пакет «N по M минут» или слово «индив» и время."""
+    if not re.search(r"\d{1,2}:\d{2}", norm) and not _ANY_TIME_RE.search(norm):
+        return False
+    return bool(find_package(norm) or _INDIV_WORD_RE.search(norm))
+
+
+def _parse_indiv_message(
+    norm: str,
+    posted_msk: datetime,
+    posted_date: date,
+    message_id: Optional[int],
+    sender_id: Optional[int],
+    msg_subject: Optional[str],
+    msg_kind: Optional[str],
+    msg_urgent: bool,
+    msg_rate: bool,
+    msg_theme: Optional[str],
+    deadline_time: Optional[time],
+    finish_before: Optional[time],
+) -> Optional[ParseResult]:
+    """Разбор заявок из темы «Индивидуальные занятия».
+
+    Учитывает пакеты «N индивов по M минут» (N последовательных слотов),
+    альтернативные даты/времена (варианты через option_id), диапазоны
+    «с 13:00 до 14:30», «по одному индиву в день» и «любое время до 19:00».
+    Возвращает None, если сообщение не похоже на индивидуальную заявку.
+    """
+    if not _indiv_trigger(norm):
+        return None
+
+    res = ParseResult(message_id=message_id, posted_at=posted_msk, is_indiv=True)
+    res.message_subject = msg_subject
+    res.message_kind = msg_kind
+
+    pkg = find_package(norm)
+    dur_single = find_duration(norm)
+    if pkg is not None:
+        pkg_n, pkg_m = pkg
+        assumed_duration = False
+    else:
+        pkg_n = 1
+        if dur_single is not None:
+            pkg_m = dur_single
+            assumed_duration = False
+        else:
+            pkg_m = 30
+            assumed_duration = True
+    total_min = pkg_n * pkg_m
+    has_explicit_pkg = pkg is not None
+
+    raw_line = norm.strip()[:2000]
+    is_new = detect_new_group(norm)
+
+    def deadline_for(slot_date: Optional[date], start_dt: Optional[datetime]) -> Optional[datetime]:
+        if not deadline_time or not slot_date:
+            return None
+        if finish_before is not None and finish_before == deadline_time:
+            return None
+        cand = datetime.combine(slot_date, deadline_time, MSK)
+        if start_dt and cand > start_dt:
+            cand = datetime.combine(posted_date, deadline_time, MSK)
+        return cand
+
+    opt_counter = [0]
+
+    def next_option() -> str:
+        opt_counter[0] += 1
+        return f"o{opt_counter[0]}"
+
+    def add_flex_entry(
+        dates: list[date],
+        start_t: time,
+        end_t: time,
+        duration_min: int,
+        extra_warnings: list[str],
+    ) -> None:
+        res.flexible.append({
+            "message_id": message_id,
+            "date": dates[0].isoformat() if len(dates) == 1 else None,
+            "dates": [d.isoformat() for d in dates],
+            "start": start_t.isoformat(),
+            "end": end_t.isoformat(),
+            "duration_min": duration_min,
+            "subject": msg_subject,
+            "group_label": msg_subject,
+            "kind": msg_kind,
+            "role": "main",
+            "reason": "time_window",
+            "urgent": msg_urgent,
+            "increased_rate": msg_rate,
+            "raw": raw_line,
+            "finish_before": (
+                finish_before.isoformat() if finish_before is not None else end_t.isoformat()
+            ),
+        })
+        for w in extra_warnings:
+            if w not in res.warnings:
+                res.warnings.append(w)
+
+    def add_slot(
+        slot_date: Optional[date],
+        start_t: time,
+        duration_min: int,
+        option_id: str,
+        date_source: Optional[str],
+        extra_warnings: list[str],
+    ) -> None:
+        end_t = _add_minutes(start_t, duration_min)
+        start_dt = datetime.combine(slot_date, start_t, MSK) if slot_date else None
+        end_dt = start_dt + timedelta(minutes=duration_min) if start_dt else None
+        warnings = list(extra_warnings)
+        if assumed_duration and "assumed_duration_30" not in warnings:
+            warnings.append("assumed_duration_30")
+        if slot_date is None and "no_date" not in warnings:
+            warnings.append("no_date")
+        res.slots.append(Slot(
+            message_id=message_id,
+            posted_at=posted_msk,
+            date=slot_date,
+            start=start_t,
+            end=end_t,
+            start_dt=start_dt,
+            end_dt=end_dt,
+            duration_min=duration_min,
+            subject=msg_subject,
+            group_num=None,
+            group_label=msg_subject,
+            class_label=None,
+            is_new=is_new,
+            kind=msg_kind,
+            role="main",
+            urgent=msg_urgent,
+            increased_rate=msg_rate,
+            deadline=deadline_for(slot_date, start_dt),
+            theme=msg_theme,
+            date_source=date_source,
+            flexible=False,
+            option_id=option_id,
+            warnings=warnings,
+            raw=raw_line,
+        ))
+
+    chunks = [c for c in _ALT_WORD_RE.split(norm) if c.strip()]
+    groups: dict[tuple[tuple[date, ...], bool], list[TimeInfo]] = {}
+    group_sources: dict[tuple[tuple[date, ...], bool], dict[date, str]] = {}
+    flex_jobs: list[tuple[list[date], dict[date, str]]] = []
+    pending_alt_dates: list[date] = []
+    pending_sources: dict[date, str] = {}
+    last_dates: tuple[date, ...] = ()
+    last_alt = True
+    last_sources: dict[date, str] = {}
+
+    def add_group(
+        dates_seq: tuple[date, ...],
+        alt: bool,
+        times_list: list[TimeInfo],
+        sources: dict[date, str],
+    ) -> None:
+        key = (dates_seq, alt)
+        groups.setdefault(key, []).extend(times_list)
+        group_sources.setdefault(key, {}).update(sources)
+
+    for ci, chunk in enumerate(chunks):
+        raw_hits = find_dates(chunk, posted_date)
+        dhits = _dedupe_date_hits_by_date(raw_hits)
+        masked = mask_spans(chunk, [(h.start, h.end) for h in raw_hits])
+        times, _dl, _sp = find_times(masked)
+        any_time = bool(_ANY_TIME_RE.search(chunk))
+        own_dates = [h.date for h in dhits]
+        source_map = {
+            h.date: ("weekday" if h.kind in ("weekday", "weekday_short") else "explicit")
+            for h in dhits
+        }
+        has_times = bool(times)
+
+        if own_dates and not has_times and not any_time:
+            # Дата без времени: приклеиваем к следующему фрагменту как альтернативу.
+            for d in own_dates:
+                if d not in pending_alt_dates:
+                    pending_alt_dates.append(d)
+            pending_sources.update(source_map)
+            continue
+        if not own_dates and not has_times and not any_time:
+            continue
+
+        came_from_pending = False
+        if pending_alt_dates:
+            came_from_pending = True
+            dates_list = list(dict.fromkeys(pending_alt_dates + own_dates))
+            for d, s in pending_sources.items():
+                source_map.setdefault(d, s)
+            pending_alt_dates = []
+            pending_sources = {}
+        elif own_dates:
+            dates_list = list(own_dates)
+        else:
+            dates_list = list(last_dates)
+            source_map = dict(last_sources)
+
+        dates_seq = tuple(dates_list)
+        if len(dates_seq) <= 1:
+            alt = True
+        elif came_from_pending:
+            alt = True
+        elif ci == 0 or not own_dates:
+            alt = bool(last_alt) if not own_dates else False
+        else:
+            alt = True
+        if not own_dates:
+            source_map = dict(last_sources)
+
+        if any_time:
+            flex_jobs.append((list(dates_seq), dict(source_map)))
+            if not times:
+                last_dates, last_alt, last_sources = dates_seq, alt, dict(source_map)
+                continue
+
+        # «05.12.2026 в 10:00, 06.12.2026 в 09:30» — время привязано к своей дате.
+        if (not came_from_pending and not any_time and len(dhits) > 1
+                and len(times) > 1 and alt is False):
+            paired: dict[date, list[TimeInfo]] = {}
+            ok = True
+            for idx, h in enumerate(dhits):
+                next_pos = dhits[idx + 1].start if idx + 1 < len(dhits) else len(chunk) + 1
+                ts = [t for t in times if h.end <= t.pos < next_pos]
+                if not ts:
+                    ok = False
+                    break
+                paired[h.date] = ts
+            if ok:
+                for d, ts in paired.items():
+                    add_group((d,), True, _dedupe_time_infos(ts), {d: source_map.get(d, "explicit")})
+                last_dates, last_alt, last_sources = dates_seq, alt, dict(source_map)
+                continue
+
+        add_group(dates_seq, alt, times, source_map)
+        last_dates, last_alt, last_sources = dates_seq, alt, dict(source_map)
+
+    # «любое время до 19:00 закончить» — гибкое окно на всю длину пакета.
+    for dates_list, sources in flex_jobs:
+        if not dates_list:
+            continue
+        win_end = finish_before or time(23, 59)
+        add_flex_entry(dates_list, time(0, 0), win_end, total_min, [])
+
+    def build_variants(times_list: list[TimeInfo]) -> list[tuple[TimeInfo, time, int, int, list[str]]]:
+        """(исходный TimeInfo, время старта, длительность урока, число уроков, warnings)."""
+        out: list[tuple[TimeInfo, time, int, int, list[str]]] = []
+        for t in _dedupe_time_infos(times_list):
+            warns: list[str] = []
+            sessions = pkg_n
+            duration = pkg_m
+            if t.end is not None:
+                range_dur = _minutes_between(t.start, t.end)
+                if has_explicit_pkg:
+                    if range_dur != total_min:
+                        warns.append(f"package_range_mismatch:{total_min}!={range_dur}")
+                else:
+                    sessions = 1
+                    duration = range_dur
+            out.append((t, t.start, duration, sessions, warns))
+        return out
+
+    def variants_differ(variants: list[tuple]) -> bool:
+        return len(variants) > 1
+
+    for (dates_seq, alt), times_list in groups.items():
+        if not times_list:
+            continue
+        variants = build_variants(times_list)
+        window_variants = [v for v in variants if v[0].window]
+        plain_variants = [v for v in variants if not v[0].window]
+        src_map = group_sources.get((dates_seq, alt), {})
+        for _t, vstart, vdur, _sessions, _w in window_variants:
+            add_flex_entry(list(dates_seq), vstart, _t.end or finish_before or time(23, 59),
+                           total_min, [])
+        if not plain_variants:
+            continue
+
+        if not dates_seq:
+            # Без даты всё равно создаём слоты, чтобы заявка попала в отчёт с no_date.
+            for v in plain_variants:
+                opt = next_option()
+                for i in range(v[3]):
+                    add_slot(None, _add_minutes(v[1], i * v[2]), v[2], opt, None, v[4])
+            continue
+
+        if alt or len(dates_seq) == 1:
+            # Каждая дата самостоятельна (альтернатива); внутри даты — альтернативные времена.
+            for d in dates_seq:
+                for v in plain_variants:
+                    opt = next_option()
+                    for i in range(v[3]):
+                        add_slot(
+                            d,
+                            _add_minutes(v[1], i * v[2]),
+                            v[2],
+                            opt,
+                            src_map.get(d, "explicit"),
+                            v[4],
+                        )
+            continue
+
+        # Несколько дат без «или»: пакет распределяется по дням.
+        n_dates = len(dates_seq)
+        if pkg_n <= 1:
+            # Один урок на нескольких датах — это альтернативные даты.
+            for d in dates_seq:
+                for v in plain_variants:
+                    opt = next_option()
+                    for i in range(v[3]):
+                        add_slot(
+                            d,
+                            _add_minutes(v[1], i * v[2]),
+                            v[2],
+                            opt,
+                            src_map.get(d, "explicit"),
+                            v[4],
+                        )
+            continue
+
+        base, rem = divmod(pkg_n, n_dates)
+        counts = [base + (1 if idx < rem else 0) for idx in range(n_dates)]
+        # Времена на каждый день — альтернативы; перебираем сочетания по датам.
+        per_date_variants = [plain_variants for _ in range(n_dates)]
+        for combo in product(*per_date_variants):
+            opt = next_option()
+            for idx, d in enumerate(dates_seq):
+                v = combo[idx]
+                for i in range(counts[idx]):
+                    add_slot(
+                        d,
+                        _add_minutes(v[1], i * v[2]),
+                        v[2],
+                        opt,
+                        src_map.get(d, "explicit"),
+                        v[4],
+                    )
+
+    return res
 
 
 def parse_message(
@@ -828,11 +1262,33 @@ def parse_message(
     sec_kind = msg_kind
     sec_new = False
     default_duration: Optional[int] = None
+    default_package: Optional[tuple[int, int]] = None
     pending_groups: list[GroupInfo] = []
     pending_times: list[_PendingTime] = []
     last_group: Optional[GroupInfo] = None
     all_explicit_dates: list[date] = []
     ctx_weekday: Optional[date] = None
+
+    # «до 19:00 закончить» — не время начала урока, а крайний срок окончания
+    finish_before: Optional[time] = None
+    finish_m = re.search(
+        r"(?i)(?:до\s+(\d{1,2}):(\d{2})\s*(?:законч\w*|заверш\w*|усп\w*)|"
+        r"(?:законч\w*|заверш\w*|усп\w*)\s+до\s+(\d{1,2}):(\d{2}))",
+        norm,
+    )
+    if finish_m:
+        fh = finish_m.group(1) or finish_m.group(3)
+        fm = finish_m.group(2) or finish_m.group(4)
+        if fh and fm:
+            finish_before = _mk_time(int(fh), int(fm))
+
+    indiv = _parse_indiv_message(
+        norm, posted_msk, posted_date, message_id, sender_id,
+        res.message_subject, msg_kind, msg_urgent, msg_rate, msg_theme,
+        deadline_time, finish_before,
+    )
+    if indiv is not None:
+        return indiv
 
     def deadline_for(slot_date: Optional[date], start_dt: Optional[datetime]) -> Optional[datetime]:
         if not deadline_time or not slot_date:
@@ -887,6 +1343,7 @@ def parse_message(
         role: str = "main",
         extra_warnings: Optional[list[str]] = None,
         anchor_start: Optional[time] = None,
+        duration_override: Optional[int] = None,
     ) -> None:
         warnings = list(extra_warnings or [])
         label = group.group_label if group else res.message_subject
@@ -923,7 +1380,7 @@ def parse_message(
                     and kind not in ("доп", "установочный", "вводный"):
                 warnings.append(f"duration_mismatch:{effective_declared}!={duration}")
         else:
-            duration = declared
+            duration = duration_override if (duration_override is not None and role == "main") else declared
             if duration is None and role in ("доп", "вводный", "основной", "установочный"):
                 duration = 30
                 warnings.append("assumed_duration_30")
@@ -1352,7 +1809,8 @@ def is_offer_sender(sender_id: Optional[int]) -> bool:
 
 
 _OFFER_HEADER_RE = re.compile(
-    r"(?i)(ищем|ищу\b|требуются|требуется|нужен\s+преподават|нужна\s+замена|нужны\s+преподават|"
+    r"(?i)(ищем|ищу\b|требуются|требуется|нужен\s+(?:преподават|педагог|учител|специалист)\w*|"
+    r"нужен\s+индив|нужна\s+замена|нужны\s+преподават|"
     r"актуальн\w*\s+замен|срочн\w*\s+замен|разов\w*\s+замен|постоянн\w*\s+замен|постоянн\w*\s+основ|"
     r"ваканс|открыт\w*\s+слот|открытие\s+слот|замен\w*\s+на\b|замен\w*\s+урок|"
     r"новая\s+группа|новую\s+группу|новые\s+группы|новых\s+групп|новой\s+группы|"
@@ -1373,27 +1831,50 @@ _PERSONAL_RE = re.compile(
 )
 
 
-def is_offer_message(text: str, sender_id: Optional[int] = None, reply_to: Optional[int] = None) -> bool:
+def is_offer_message(
+    text: str,
+    sender_id: Optional[int] = None,
+    reply_to: Optional[int] = None,
+    topic_id: Optional[int] = None,
+) -> bool:
     """Общая заявка на замену/новую группу (а не реплика в диалоге с преподавателем).
 
     sender_id — id автора; если задан ZAMENY_STAFF_IDS и автор не из списка,
-    сообщение не считаем заявкой.
+    сообщение не считаем заявкой (кроме темы индивидуальных занятий, где
+    заявки публикуют преподаватели).
     reply_to — id сообщения, на которое это ответ (корень форум-топика задаётся
-    через ZAMENY_TOPIC_ID / MULTIBOT_TARGET_TOPIC_ID).
+    через ZAMENY_TOPIC_ID / MULTIBOT_TARGET_TOPIC_ID / MULTIBOT_INDIV_TOPIC_ID).
+    topic_id — тема, в которой находится сообщение (если известна).
     """
-    if STAFF_IDS and sender_id is not None and sender_id not in STAFF_IDS:
-        return False
     txt = text.strip()
     if not txt:
+        return False
+
+    effective_topic = topic_id
+    if effective_topic is None and reply_to is not None:
+        if OFFER_ROOT_TOPIC_ID is not None and reply_to == OFFER_ROOT_TOPIC_ID:
+            effective_topic = OFFER_ROOT_TOPIC_ID
+        elif INDIV_TOPIC_ID is not None and reply_to == INDIV_TOPIC_ID:
+            effective_topic = INDIV_TOPIC_ID
+    is_indiv = (
+        effective_topic is not None
+        and INDIV_TOPIC_ID is not None
+        and effective_topic == INDIV_TOPIC_ID
+    ) or (
+        effective_topic is None
+        and INDIV_TOPIC_ID is None
+        and bool(_INDIV_WORD_RE.search(txt))
+    )
+
+    if not is_indiv and STAFF_IDS and sender_id is not None and sender_id not in STAFF_IDS:
         return False
     if _PERSONAL_RE.search(txt) and not re.search(r"(?i)ищем\s+преподавател", txt):
         return False
     if _OFFER_HEADER_RE.search(txt):
         return True
     # короткие «голые» объявления вроде «Scratch_640 NEW 1-2 класс (60 минут) 15:00 — 16:00»
-    top_level = reply_to is None or (
-        OFFER_ROOT_TOPIC_ID is not None and reply_to == OFFER_ROOT_TOPIC_ID
-    )
+    roots = {t for t in (OFFER_ROOT_TOPIC_ID, INDIV_TOPIC_ID, effective_topic) if t}
+    top_level = reply_to is None or (bool(roots) and reply_to in roots)
     if top_level and len(txt) <= 600 and bool(find_groups(txt)) and bool(re.search(r"\d{1,2}:\d{2}", txt)):
         return True
     return False

@@ -280,6 +280,7 @@ def subjects_kb(user: Optional[User]) -> InlineKeyboardMarkup:
 def notify_menu_text(user: Optional[User]) -> str:
     scope = user.notify_scope_value if user else "success"
     heartbeat = user.notify_heartbeat_enabled if user else True
+    indiv = user.indiv_enabled_value if user else True
     lines = [
         "🔔 <b>Что присылать</b>",
         "",
@@ -296,6 +297,12 @@ def notify_menu_text(user: Optional[User]) -> str:
         "ответов отправлено).",
         f"Сейчас: {'🕘 включён' if heartbeat else '🔕 выключен'}",
         "",
+        "🧑‍🏫 <b>Индивидуальные занятия</b> — заявки из темы «Индивидуальные занятия» "
+        "(индивидуальные уроки на 30/60 минут, пакеты из нескольких индивов). "
+        "Если выключить, бот перестанет следить за этой темой, присылать по ней "
+        "уведомления и отвечать в ней; обычные замены продолжат работать.",
+        f"Сейчас: {'✅ включены' if indiv else '⬜ выключены'}",
+        "",
         "Администратору отдельно приходит общий отчёт по всем активным пользователям.",
     ]
     return "\n".join(lines)
@@ -304,6 +311,7 @@ def notify_menu_text(user: Optional[User]) -> str:
 def notify_kb(user: Optional[User]) -> InlineKeyboardMarkup:
     scope = user.notify_scope_value if user else "success"
     heartbeat = user.notify_heartbeat_enabled if user else True
+    indiv = user.indiv_enabled_value if user else True
     rows: list[list[InlineKeyboardButton]] = []
     if scope == "success":
         rows.append([btn("✅ Только успешные замены — выбрано", "notif_scope:success")])
@@ -315,6 +323,10 @@ def notify_kb(user: Optional[User]) -> InlineKeyboardMarkup:
         rows.append([btn("🕘 Ежечасный отчёт: включён", "notif_heartbeat:off")])
     else:
         rows.append([btn("🔕 Ежечасный отчёт: выключен", "notif_heartbeat:on")])
+    if indiv:
+        rows.append([btn("✅ Индивидуальные замены: включены", "indiv:off")])
+    else:
+        rows.append([btn("⬜ Индивидуальные замены: выключены", "indiv:on")])
     rows.append([btn("🎯 Слоты поиска замен", "slots_menu")])
     rows.append([btn("💬 Автоответ в группе", "reply_menu")])
     rows.append([btn("⬅️ В меню", "menu")])
@@ -659,6 +671,10 @@ def status_text(user: Optional[User]) -> str:
     lines.append(
         "🕘 Ежечасный отчёт: "
         + ("включён" if user.notify_heartbeat_enabled else "выключен")
+    )
+    lines.append(
+        "🧑‍🏫 Индивидуальные замены: "
+        + ("✅ включены" if user.indiv_enabled_value else "⬜ выключены")
     )
     lines.append(
         "💬 Автоответ в группе: "

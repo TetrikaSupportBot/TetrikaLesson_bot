@@ -383,6 +383,7 @@ class OfferDecision:
     reply_message_id: Optional[int] = None
     reply_error: Optional[str] = None
     reply_ms: Optional[float] = None
+    is_indiv: bool = False
 
     @property
     def ok_units(self) -> list[UnitResult]:
@@ -438,6 +439,12 @@ def evaluate_flex(
         return [FlexResult("incomplete", flex)]
     st_t = dt_time.fromisoformat(flex["start"])
     en_t = dt_time.fromisoformat(flex["end"])
+    finish_t: Optional[time] = None
+    if flex.get("finish_before"):
+        try:
+            finish_t = dt_time.fromisoformat(str(flex["finish_before"]))
+        except ValueError:
+            finish_t = None
     dur = int(flex["duration_min"])
     out: list[FlexResult] = []
     for ds in dates:
@@ -456,6 +463,10 @@ def evaluate_flex(
         if flex.get("reason") == "time_window":
             win_s = datetime.combine(day, st_t, MSK)
             win_e = datetime.combine(day, en_t, MSK)
+            if finish_t is not None:
+                deadline_dt = datetime.combine(day, finish_t, MSK)
+                if deadline_dt < win_e:
+                    win_e = deadline_dt
             earliest = max(win_s, posted_at + timedelta(minutes=MIN_LEAD_MIN))
             latest_start = win_e - timedelta(minutes=dur)
             if earliest > latest_start:
@@ -474,6 +485,11 @@ def evaluate_flex(
         else:
             st = datetime.combine(day, st_t, MSK)
             en = datetime.combine(day, en_t, MSK)
+            if finish_t is not None:
+                deadline_dt = datetime.combine(day, finish_t, MSK)
+                if deadline_dt < en:
+                    out.append(FlexResult("no_window", flex, day=day, duration_min=dur))
+                    continue
             lead_min = (st - posted_at).total_seconds() / 60
             if lead_min < MIN_LEAD_MIN:
                 out.append(FlexResult("lead", flex, day=day, duration_min=dur))
@@ -598,7 +614,9 @@ def evaluate_message(
     """
     d = OfferDecision(message_id=message_id, posted_at=posted_at, status="ignored")
 
-    if check_offer and not is_offer_message(text, sender_id, reply_to):
+    if check_offer and not is_offer_message(
+        text, sender_id, reply_to, topic_id=(topic_id or None)
+    ):
         return d
 
     if allowed_subjects is None:
@@ -636,6 +654,7 @@ def evaluate_message(
 
     t0 = time.perf_counter()
     res = parse_message(text, posted_at, message_id=message_id, sender_id=sender_id)
+    d.is_indiv = bool(getattr(res, "is_indiv", False))
     t1 = time.perf_counter()
     d.parse_ms = (t1 - t0) * 1000
     d.parsed_slots = len(res.slots)
@@ -1195,6 +1214,7 @@ class MultibotNotifier:
         self.allowed_subjects = set(allowed_subjects or ALLOWED_SUBJECTS)
         self._lock = threading.Lock()
         self._conn: Optional[sqlite3.Connection] = None
+        self._has_indiv_col = False
         if not path.exists():
             log.info("Multibot DB %s ещё не создана — уведомления через мультибота выключены", path)
             return
@@ -1203,6 +1223,7 @@ class MultibotNotifier:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout = 5000")
             cols = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+            self._has_indiv_col = "indiv_enabled" in cols
             if "tracked_subjects" not in cols:
                 conn.close()
                 log.warning(
@@ -1391,20 +1412,25 @@ class MultibotNotifier:
         availability_payload = self._availability_from_decision(d)
         offer_kinds, has_increased_rate = decision_offer_kind_info(d)
         excluded_kinds = getattr(d, "excluded_kinds", None) or {}
+        is_indiv = bool(getattr(d, "is_indiv", False))
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         dedupe_key = f"offer:{d.message_id}:{d.status}"
         inserted = 0
+        indiv_col = "indiv_enabled" if self._has_indiv_col else "1 AS indiv_enabled"
         with self._lock:
             try:
                 rows = conn.execute(
-                    """
-                    SELECT tg_user_id, tracked_subjects, availability_mode, custom_availability
+                    f"""
+                    SELECT tg_user_id, tracked_subjects, availability_mode,
+                           custom_availability, {indiv_col}
                     FROM users
                     WHERE tg_session_enc IS NOT NULL AND tetrika_cookie_enc IS NOT NULL
                     """
                 ).fetchall()
                 for row in rows:
                     user_id = int(row["tg_user_id"])
+                    if is_indiv and self._has_indiv_col and not int(row["indiv_enabled"] or 0):
+                        continue
                     user_slots = self._slots_for_conn(conn, user_id)
                     if user_slots is not None and not user_slots:
                         # Слоты не настроены — заявки пользователю не подходят.
@@ -1459,6 +1485,7 @@ class MultibotNotifier:
                         "status": d.status,
                         "subjects": offer_subjects,
                         "matched": matched,
+                        "is_indiv": is_indiv,
                     }
                     if availability_payload is not None:
                         body["availability"] = availability_payload
@@ -1502,6 +1529,7 @@ class ZamenyBot:
         *,
         chat_id: int,
         topic_id: int,
+        indiv_topic_id: Optional[int] = None,
         report_target: int | str | list[int | str],
         reply_text: str,
         report_all_offers: bool,
@@ -1535,6 +1563,13 @@ class ZamenyBot:
         self.now_provider: Callable[[], datetime] = now_provider or (lambda: datetime.now(MSK))
         self.chat_id = chat_id
         self.topic_id = topic_id
+        self.worker_indiv_topic_id: Optional[int] = (
+            indiv_topic_id if indiv_topic_id and indiv_topic_id != topic_id else None
+        )
+        self.indiv_topic_id: Optional[int] = self.worker_indiv_topic_id
+        self.topics: tuple[int, ...] = tuple(
+            t for t in dict.fromkeys((topic_id, self.indiv_topic_id)) if t
+        )
         self.report_targets: list[int | str] = (
             list(report_target) if isinstance(report_target, (list, tuple, set)) else [report_target]
         ) or ["me"]
@@ -1572,21 +1607,31 @@ class ZamenyBot:
                 return {s for s in normalized if s in ALLOWED_SUBJECTS}
         return set(ALLOWED_SUBJECTS)
 
+    def set_indiv_enabled(self, enabled: bool) -> None:
+        """Включает/выключает мониторинг темы индивидуальных занятий на лету."""
+        self.indiv_topic_id = self.worker_indiv_topic_id if enabled else None
+        self.topics = tuple(
+            t for t in dict.fromkeys((self.topic_id, self.indiv_topic_id)) if t
+        )
+
     def topic_of(self, event: events.NewMessage.Event) -> Optional[int]:
         rt = getattr(event.message, "reply_to", None)
         if rt is None:
             return None
         return getattr(rt, "reply_to_top_id", None) or getattr(rt, "reply_to_msg_id", None)
 
-    def reply_to_id(self, event: events.NewMessage.Event) -> Optional[int]:
+    def reply_to_id(
+        self, event: events.NewMessage.Event, topic: Optional[int] = None
+    ) -> Optional[int]:
         rt = getattr(event.message, "reply_to", None)
         if rt is None:
             return None
+        topic = self.topic_id if topic is None else topic
         top = getattr(rt, "reply_to_top_id", None)
         msg = getattr(rt, "reply_to_msg_id", None)
-        if top == self.topic_id and msg != self.topic_id:
+        if top == topic and msg != topic:
             return msg
-        return self.topic_id if msg == self.topic_id else msg
+        return topic if msg == topic else msg
 
     async def on_new_message(self, event: events.NewMessage.Event) -> None:
         # Обработчик должен быть максимально быстрым: только дешёвые проверки и постановка в очередь.
@@ -1595,10 +1640,15 @@ class ZamenyBot:
                 return
             if event.chat_id != self.chat_id:
                 return
-            if self.topic_of(event) != self.topic_id:
+            topic = self.topic_of(event)
+            if topic not in self.topics:
                 return
             sender_id = event.sender_id
-            if STAFF_IDS and sender_id not in STAFF_IDS:
+            is_indiv_topic = (
+                self.indiv_topic_id is not None and topic == self.indiv_topic_id
+            )
+            # В теме индивидуальных занятий заявки публикуют преподаватели, не staff.
+            if not is_indiv_topic and STAFF_IDS and sender_id not in STAFF_IDS:
                 return
             text = (event.raw_text or "").strip()
             if not text:
@@ -1612,9 +1662,9 @@ class ZamenyBot:
             job = IncomingJob(
                 message_id=event.id,
                 chat_id=event.chat_id,
-                topic_id=self.topic_id,
+                topic_id=topic,
                 sender_id=sender_id,
-                reply_to=self.reply_to_id(event),
+                reply_to=self.reply_to_id(event, topic),
                 text=text,
                 message_date=msg_date,
                 handler_wall=handler_wall,
@@ -1658,7 +1708,7 @@ class ZamenyBot:
                 free_by_day=None,
                 reply_text=self.reply_text,
                 this_chat_id=self.chat_id,
-                topic_id=self.topic_id,
+                topic_id=job.topic_id,
                 allowed_subjects=self.allowed_subjects_now(),
                 slots=slot_specs,
             )
@@ -1677,7 +1727,7 @@ class ZamenyBot:
                 free_by_day=free,
                 reply_text=self.reply_text,
                 this_chat_id=self.chat_id,
-                topic_id=self.topic_id,
+                topic_id=job.topic_id,
                 allowed_subjects=self.allowed_subjects_now(),
                 allowed_kinds=self.allowed_kinds,
                 increased_only=self.increased_only,
@@ -1725,7 +1775,7 @@ class ZamenyBot:
         d.queue_ms = queue_ms
         # перерисовываем отчёт с учётом таймингов очереди/доставки и результата ответа
         t_render0 = time.perf_counter()
-        d.report_text = render_report(d, job.text, this_chat_id=self.chat_id, topic_id=self.topic_id)
+        d.report_text = render_report(d, job.text, this_chat_id=self.chat_id, topic_id=job.topic_id)
         d.render_ms = (time.perf_counter() - t_render0) * 1000
         d.internal_ms = d.parse_ms + d.match_ms + (d.reply_ms or 0.0) + d.render_ms
         if d.status == "ignored":
@@ -1789,7 +1839,7 @@ class ZamenyBot:
         request = functions.messages.SendMessageRequest(
             peer=peer,
             message=text,
-            reply_to=types.InputReplyToMessage(reply_to_msg_id=job.message_id, top_msg_id=self.topic_id),
+            reply_to=types.InputReplyToMessage(reply_to_msg_id=job.message_id, top_msg_id=job.topic_id),
         )
         try:
             result = await self.client(request)
@@ -1891,6 +1941,15 @@ class ZamenyBot:
             f"ответов {self.replies_sent}, ошибок {self.reply_errors}"
         )
         lines.append("• Режим: автоответ в группе включён" if self.auto_reply else "• Режим: DRY-RUN (в группу не пишет)")
+        if self.worker_indiv_topic_id is not None:
+            lines.append(
+                "• Индивидуальные замены: "
+                + (
+                    f"✅ включены (тема {self.indiv_topic_id})"
+                    if self.indiv_topic_id is not None
+                    else "⬜ выключены"
+                )
+            )
         if self.availability_mode == MODE_CUSTOM:
             lines.append(
                 "• Доступность: 🕓 свои промежутки — "
@@ -2068,6 +2127,20 @@ async def listen(args: argparse.Namespace) -> None:
         if not raw_topic:
             raise SystemExit("Не задан ZAMENY_TOPIC_ID/MULTIBOT_TARGET_TOPIC_ID в .env")
         topic_id = int(raw_topic)
+        raw_indiv_topic = (
+            os.getenv("MULTIBOT_INDIV_TOPIC_ID")
+            or os.getenv("ZAMENY_INDIV_TOPIC_ID")
+            or ""
+        ).strip()
+        indiv_topic_id: Optional[int] = None
+        if raw_indiv_topic:
+            try:
+                indiv_topic_id = int(raw_indiv_topic)
+            except ValueError as exc:
+                raise SystemExit(
+                    "MULTIBOT_INDIV_TOPIC_ID должен быть целым числом, "
+                    f"получено: {raw_indiv_topic!r}"
+                ) from exc
         report_targets = parse_report_targets(os.getenv("REPORT_CHAT_ID", "me"))
         reply_text = os.getenv("ZAMENY_REPLY_TEXT", "Могу взять").strip() or "Могу взять"
         report_all = env_bool("ZAMENY_REPORT_ALL_OFFERS", False)
@@ -2166,6 +2239,7 @@ async def listen(args: argparse.Namespace) -> None:
             store=store,
             chat_id=chat_id,
             topic_id=topic_id,
+            indiv_topic_id=indiv_topic_id,
             report_target=report_targets,
             reply_text=reply_text,
             report_all_offers=report_all,
@@ -2205,10 +2279,13 @@ async def listen(args: argparse.Namespace) -> None:
             availability_txt = "🕓 свои промежутки: " + format_custom_availability(custom_windows)
         else:
             availability_txt = "📅 по свободным часам из расписания Тетрики"
+        topics_log = str(topic_id)
+        if indiv_topic_id is not None and indiv_topic_id != topic_id:
+            topics_log += f" + {indiv_topic_id}"
         log.info(
-            "Слушаю чат %s, тема %s. Аккаунт %s (@%s). Отчёты: %r. %s. Доступность: %s. "
+            "Слушаю чат %s, темы %s. Аккаунт %s (@%s). Отчёты: %r. %s. Доступность: %s. "
             "Предметы: %s (источник: %s). Тихие часы: %s. Heartbeat: каждые %s сек.",
-            chat_id, topic_id, getattr(me, "first_name", ""), getattr(me, "username", ""),
+            chat_id, topics_log, getattr(me, "first_name", ""), getattr(me, "username", ""),
             report_targets, mode_txt, availability_txt, subjects_txt, subjects_source,
             quiet_hours_text(), heartbeat_sec,
         )
@@ -2232,32 +2309,40 @@ async def listen(args: argparse.Namespace) -> None:
         if args.catch_up:
             try:
                 cutoff = datetime.now(timezone.utc) - timedelta(minutes=5)
-                recent = await client.get_messages(chat_id, limit=30, reply_to=topic_id)
-                for msg in reversed(recent):
-                    if msg.date is None or msg.date < cutoff:
-                        continue
-                    if msg.out or not msg.text:
-                        continue
-                    rt = getattr(msg, "reply_to", None)
-                    reply_to = None
-                    if rt is not None:
-                        top = getattr(rt, "reply_to_top_id", None)
-                        mid = getattr(rt, "reply_to_msg_id", None)
-                        reply_to = mid if (top == topic_id and mid != topic_id) else topic_id
-                    bot.queue.put_nowait(IncomingJob(
-                        message_id=msg.id,
-                        chat_id=chat_id,
-                        topic_id=topic_id,
-                        sender_id=msg.sender_id,
-                        reply_to=reply_to,
-                        text=msg.text,
-                        message_date=msg.date,
-                        handler_wall=time.time(),
-                        handler_mono=time.perf_counter(),
-                        delivery_lag_ms=None,
-                        allow_reply=False,
-                    ))
-                log.info("Догон: проверено последних сообщений: %s", len(recent))
+                catch_topics = [topic_id]
+                if indiv_topic_id is not None and indiv_topic_id != topic_id:
+                    catch_topics.append(indiv_topic_id)
+                total_recent = 0
+                for catch_topic in catch_topics:
+                    recent = await client.get_messages(chat_id, limit=30, reply_to=catch_topic)
+                    total_recent += len(recent)
+                    for msg in reversed(recent):
+                        if msg.date is None or msg.date < cutoff:
+                            continue
+                        if msg.out or not msg.text:
+                            continue
+                        rt = getattr(msg, "reply_to", None)
+                        reply_to = None
+                        if rt is not None:
+                            top = getattr(rt, "reply_to_top_id", None)
+                            mid = getattr(rt, "reply_to_msg_id", None)
+                            reply_to = (
+                                mid if (top == catch_topic and mid != catch_topic) else catch_topic
+                            )
+                        bot.queue.put_nowait(IncomingJob(
+                            message_id=msg.id,
+                            chat_id=chat_id,
+                            topic_id=catch_topic,
+                            sender_id=msg.sender_id,
+                            reply_to=reply_to,
+                            text=msg.text,
+                            message_date=msg.date,
+                            handler_wall=time.time(),
+                            handler_mono=time.perf_counter(),
+                            delivery_lag_ms=None,
+                            allow_reply=False,
+                        ))
+                log.info("Догон: проверено последних сообщений: %s", total_recent)
             except Exception:  # noqa: BLE001
                 log.exception("Не удалось догнать пропущенные сообщения")
 

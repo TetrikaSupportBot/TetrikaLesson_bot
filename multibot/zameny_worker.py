@@ -110,6 +110,7 @@ class WorkerConfig:
     scan_interval_sec: float
     store_dir: Path
     admin_ids: tuple[int, ...]
+    indiv_topic_id: Optional[int] = None
 
 
 def load_worker_config(settings: Settings) -> WorkerConfig:
@@ -155,6 +156,22 @@ def load_worker_config(settings: Settings) -> WorkerConfig:
         "MULTIBOT_SCHEDULE_REFRESH_SEC",
         _env_int("ZAMENY_SCHEDULE_REFRESH_SEC", 300),
     )
+    indiv_topic_id = getattr(settings, "indiv_topic_id", None)
+    if indiv_topic_id is None:
+        raw_indiv = (
+            os.getenv("MULTIBOT_INDIV_TOPIC_ID")
+            or os.getenv("ZAMENY_INDIV_TOPIC_ID")
+            or ""
+        ).strip()
+        if raw_indiv:
+            try:
+                indiv_topic_id = int(raw_indiv)
+            except ValueError:
+                log.warning(
+                    "MULTIBOT_INDIV_TOPIC_ID должен быть числом, получено %r — отключаю тему",
+                    raw_indiv,
+                )
+                indiv_topic_id = None
     return WorkerConfig(
         enabled=_env_bool("MULTIBOT_ZAMENY_ENABLED", True),
         topic_id=topic_id,
@@ -168,6 +185,7 @@ def load_worker_config(settings: Settings) -> WorkerConfig:
         scan_interval_sec=max(10.0, _env_float("MULTIBOT_ZAMENY_SCAN_SEC", 60.0)),
         store_dir=settings.db_path.parent / "zameny",
         admin_ids=tuple(settings.admin_ids),
+        indiv_topic_id=indiv_topic_id,
     )
 
 
@@ -331,10 +349,12 @@ class OutboxNotifier:
             )
             availability = MultibotNotifier._availability_from_decision(d)
             offer_kinds, has_increased_rate = decision_offer_kind_info(d)
+            is_indiv = bool(getattr(d, "is_indiv", False))
             payload_obj: dict[str, Any] = {
                 "message_id": d.message_id,
                 "status": d.status,
                 "subjects": offer_subjects,
+                "is_indiv": is_indiv,
             }
             if availability is not None:
                 payload_obj["availability"] = availability
@@ -355,7 +375,10 @@ class OutboxNotifier:
             user_got = False
             if user is not None:
                 should_user = False
-                if not user.slots:
+                if is_indiv and not user.indiv_enabled_value:
+                    # Пользователь выключил тему индивидуальных занятий.
+                    should_user = False
+                elif not user.slots:
                     # Пустой список слотов — заявки пользователю не подходят.
                     should_user = False
                 elif always:
@@ -440,12 +463,31 @@ class _WorkerZamenyBot(ZamenyBot):
         self.allowed_kinds = set(user.offer_kinds_list)
         self.increased_only = user.offer_increased_only_value
         self.user_slots = list(user.slots)
+        self.set_indiv_enabled(
+            bool(self.worker_config.indiv_topic_id) and user.indiv_enabled_value
+        )
+
+    async def on_new_message(self, event: events.NewMessage.Event) -> None:
+        try:
+            await asyncio.to_thread(self._refresh_settings)
+        except Exception:  # noqa: BLE001
+            log.exception("Не удалось обновить настройки перед сообщением")
+        await super().on_new_message(event)
 
     async def process_job(self, job: IncomingJob) -> Any:
         self._refresh_settings()
         current = await asyncio.to_thread(self.db.get_user, self.user_id)
         if current is None or not current.bot_enabled_value:
             # Пока шла обработка, пользователь выключил бота — ничего не отвечаем.
+            return None
+        indiv_topic = self.worker_indiv_topic_id
+        if (
+            indiv_topic is not None
+            and indiv_topic != self.topic_id
+            and job.topic_id == indiv_topic
+            and not current.indiv_enabled_value
+        ):
+            # Тема индивидуальных занятий выключена пользователем.
             return None
         try:
             exists = await asyncio.to_thread(self.store.exists, job.message_id)
@@ -574,10 +616,15 @@ class UserZamenyWorker:
         username = getattr(self.me, "username", "") or ""
         account_txt = display_name(self.me) + (f" (@{username})" if username else "")
         slots_lines = self._slots_lines(getattr(bot, "user_slots", None))
+        topics_txt = f"тема {self.config.topic_id}"
+        if bot.indiv_topic_id is not None:
+            topics_txt += f" + тема {bot.indiv_topic_id} (индивидуальные)"
+        elif self.config.indiv_topic_id is not None:
+            topics_txt += " (индивидуальные выключены)"
         lines = [
             "🚀 Бот замен: мониторинг запущен",
             f"• Аккаунт: {account_txt}",
-            f"• Чат: {self.settings.target_chat_id}, тема {self.config.topic_id}",
+            f"• Чат: {self.settings.target_chat_id}, {topics_txt}",
             f"• {self._mode_text(bot)}",
             f"• Отвечаю в группе на подходящие заявки ({subjects_txt})",
         ]
@@ -675,6 +722,13 @@ class UserZamenyWorker:
             f"ответов {bot.replies_sent}, ошибок {bot.reply_errors}"
         )
         lines.append(f"• Режим: {self._mode_text(bot)}")
+        if self.config.indiv_topic_id is not None:
+            if bot.indiv_topic_id is not None:
+                lines.append(
+                    f"• Индивидуальные замены: ✅ включены (тема {bot.indiv_topic_id})"
+                )
+            else:
+                lines.append("• Индивидуальные замены: ⬜ выключены")
         lines.append(f"• Тихие часы: {rules.quiet_hours_text()}")
         return "\n".join(lines)
 
@@ -718,6 +772,7 @@ class UserZamenyWorker:
             f"ошибок {bot.reply_errors}; в работе {hours_up:.1f} ч; расписание: {schedule}\n"
             f"   уведомления: {'все сообщения' if user.notify_scope_value == 'all' else 'только успешные'}; "
             f"ежечасный отчёт: {'вкл' if user.notify_heartbeat_enabled else 'выкл'}; "
+            f"индивидуальные: {'вкл' if user.indiv_enabled_value else 'выкл'}; "
             f"бот: {'вкл' if user.bot_enabled_value else 'выкл'}"
         )
 
@@ -844,6 +899,9 @@ class UserZamenyWorker:
                 store=store,
                 chat_id=self.settings.target_chat_id,
                 topic_id=self.config.topic_id,
+                indiv_topic_id=(
+                    self.config.indiv_topic_id if user.indiv_enabled_value else None
+                ),
                 report_target=["me"],
                 reply_text=self.config.reply_text,
                 report_all_offers=True,
@@ -861,6 +919,7 @@ class UserZamenyWorker:
             self._audit(
                 "zameny_worker_started",
                 f"chat={self.settings.target_chat_id} topic={self.config.topic_id} "
+                f"indiv_topic={self.config.indiv_topic_id if user.indiv_enabled_value else 'off'} "
                 f"mode={'auto' if bot.auto_reply else 'dry-run'} "
                 f"availability={self._availability_text(bot)}",
             )
@@ -873,13 +932,16 @@ class UserZamenyWorker:
             async def _handler(event: events.NewMessage.Event) -> None:
                 await bot.on_new_message(event)
 
+            topics_txt = str(self.config.topic_id)
+            if bot.indiv_topic_id is not None:
+                topics_txt += f" + {bot.indiv_topic_id}"
             log.info(
-                "Мониторинг замен: пользователь %s (@%s), чат %s, тема %s. %s. Доступность: %s. "
+                "Мониторинг замен: пользователь %s (@%s), чат %s, темы %s. %s. Доступность: %s. "
                 "Предметы: %s. Тихие часы: %s. Расписание: %.0f мс.",
                 self.user_id,
                 getattr(me, "username", ""),
                 self.settings.target_chat_id,
-                self.config.topic_id,
+                topics_txt,
                 self._mode_text(bot),
                 self._availability_text(bot),
                 format_subject_filter(bot.allowed_subjects_now()),
@@ -904,42 +966,54 @@ class UserZamenyWorker:
             if self.config.catch_up:
                 try:
                     cutoff = datetime.now(timezone.utc) - timedelta(minutes=5)
-                    recent = await client.get_messages(
-                        self.settings.target_chat_id,
-                        limit=30,
-                        reply_to=self.config.topic_id,
-                    )
+                    catch_topics = [self.config.topic_id]
+                    if (
+                        self.config.indiv_topic_id is not None
+                        and self.config.indiv_topic_id != self.config.topic_id
+                        and user.indiv_enabled_value
+                    ):
+                        catch_topics.append(self.config.indiv_topic_id)
+                    total_recent = 0
                     queued = 0
-                    for msg in reversed(recent):
-                        if msg.date is None or msg.date < cutoff:
-                            continue
-                        if msg.out or not msg.text:
-                            continue
-                        rt = getattr(msg, "reply_to", None)
-                        reply_to = None
-                        if rt is not None:
-                            top = getattr(rt, "reply_to_top_id", None)
-                            mid = getattr(rt, "reply_to_msg_id", None)
-                            reply_to = mid if (top == self.config.topic_id and mid != self.config.topic_id) else self.config.topic_id
-                        bot.queue.put_nowait(
-                            IncomingJob(
-                                message_id=msg.id,
-                                chat_id=self.settings.target_chat_id,
-                                topic_id=self.config.topic_id,
-                                sender_id=msg.sender_id,
-                                reply_to=reply_to,
-                                text=msg.text,
-                                message_date=msg.date,
-                                handler_wall=time.time(),
-                                handler_mono=time.perf_counter(),
-                                delivery_lag_ms=None,
-                                allow_reply=False,
-                            )
+                    for topic_id in catch_topics:
+                        recent = await client.get_messages(
+                            self.settings.target_chat_id,
+                            limit=30,
+                            reply_to=topic_id,
                         )
-                        queued += 1
+                        total_recent += len(recent)
+                        for msg in reversed(recent):
+                            if msg.date is None or msg.date < cutoff:
+                                continue
+                            if msg.out or not msg.text:
+                                continue
+                            rt = getattr(msg, "reply_to", None)
+                            reply_to = None
+                            if rt is not None:
+                                top = getattr(rt, "reply_to_top_id", None)
+                                mid = getattr(rt, "reply_to_msg_id", None)
+                                reply_to = (
+                                    mid if (top == topic_id and mid != topic_id) else topic_id
+                                )
+                            bot.queue.put_nowait(
+                                IncomingJob(
+                                    message_id=msg.id,
+                                    chat_id=self.settings.target_chat_id,
+                                    topic_id=topic_id,
+                                    sender_id=msg.sender_id,
+                                    reply_to=reply_to,
+                                    text=msg.text,
+                                    message_date=msg.date,
+                                    handler_wall=time.time(),
+                                    handler_mono=time.perf_counter(),
+                                    delivery_lag_ms=None,
+                                    allow_reply=False,
+                                )
+                            )
+                            queued += 1
                     log.info(
                         "Мониторинг замен: догон пользователя %s — проверено %s сообщений, поставлено %s",
-                        self.user_id, len(recent), queued,
+                        self.user_id, total_recent, queued,
                     )
                 except Exception:  # noqa: BLE001
                     log.exception("Мониторинг замен: не удалось догнать сообщения пользователя %s", self.user_id)

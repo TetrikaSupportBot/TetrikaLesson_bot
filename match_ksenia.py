@@ -93,11 +93,20 @@ def fmt_slot(slot) -> str:
 
 
 def build_units(slots: list) -> list[list]:
-    """Группирует слоты одной заявки в пакеты (main + доп./установочный и т.п.)."""
+    """Группирует слоты одной заявки в пакеты (main + доп./установочный и т.п.).
+
+    Слоты с одинаковым option_id — части одного варианта пакета (например,
+    «2 индива по 30 минут» или «3 индива по дням»); разные option_id —
+    альтернативные варианты, любой из которых может подойти.
+    """
     grouped: dict[tuple, list] = defaultdict(list)
     for slot in slots:
-        key = (slot.date, slot.group_label or slot.subject)
-        grouped[key].append(slot)
+        option_id = getattr(slot, "option_id", None)
+        if option_id is not None:
+            grouped[("option", option_id)].append(slot)
+        else:
+            key = ("group", slot.date, slot.group_label or slot.subject)
+            grouped[key].append(slot)
 
     units: list[list] = []
     for group_slots in grouped.values():
@@ -108,6 +117,12 @@ def build_units(slots: list) -> list[list]:
         elif len(mains) == 1:
             units.append([mains[0], *extras])
         else:
+            # несколько основных уроков: либо один вариант пакета (option_id),
+            # либо старые независимые слоты одного дня/группы
+            option_ids = {getattr(s, "option_id", None) for s in group_slots}
+            if len(option_ids) == 1 and None not in option_ids:
+                units.append([*mains, *extras])
+                continue
             buckets: dict[int, list] = {id(m): [m] for m in mains}
             for extra in extras:
                 def distance(main_slot) -> float:

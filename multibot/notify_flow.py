@@ -60,6 +60,29 @@ async def cb_notif_scope(callback: CallbackQuery, db: Database) -> None:
     await _show_notify(callback, updated, edit=True)
 
 
+@router.callback_query(F.data.startswith("indiv:"))
+async def cb_indiv_toggle(callback: CallbackQuery, db: Database) -> None:
+    value = (callback.data or "").split(":", 1)[1]
+    if value not in {"on", "off"}:
+        await callback.answer("Неизвестный режим", show_alert=True)
+        return
+    user = ensure_user(callback.from_user, db)
+    enabled = value == "on"
+    db.set_indiv_enabled(user.tg_user_id, enabled)
+    db.audit(
+        user.tg_user_id,
+        "indiv_enabled_updated",
+        "on" if enabled else "off",
+    )
+    updated = db.get_user(user.tg_user_id)
+    await callback.answer(
+        "Индивидуальные замены включены"
+        if enabled
+        else "Индивидуальные замены выключены"
+    )
+    await _show_notify(callback, updated, edit=True)
+
+
 @router.callback_query(F.data.startswith("notif_heartbeat:"))
 async def cb_notif_heartbeat(callback: CallbackQuery, db: Database) -> None:
     value = (callback.data or "").split(":", 1)[1]

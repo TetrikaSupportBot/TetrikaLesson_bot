@@ -139,6 +139,8 @@ MULTIBOT_ADMIN_IDS=ваш_telegram_id
 MULTIBOT_DB_PATH=data/multibot.sqlite3
 MULTIBOT_TARGET_CHAT_ID=-100...
 MULTIBOT_TARGET_TOPIC_ID=...
+# Необязательно: вторая тема «Индивидуальные занятия»
+# MULTIBOT_INDIV_TOPIC_ID=...
 ```
 
 Все параметры с подробными комментариями — в [`.env.example`](.env.example).
@@ -190,11 +192,13 @@ python tests/test_slots.py
 python tests/test_multibot.py
 python tests/test_work_mode.py
 python tests/test_zameny_worker.py
+python tests/test_indiv.py
 ```
 
 Покрываются: разбор и проверка доступности, предметы и алиасы, миграции БД, фильтрация
 уведомлений, тихие часы, выбор «что присылать», логика рабочего бота, воркеры мультибота,
-ежечасные отчёты и админский дайджест. Те же тесты запускаются в GitHub Actions
+ежечасные отчёты, админский дайджест и индивидуальные замены (тема «Индивидуальные
+занятия»). Те же тесты запускаются в GitHub Actions
 ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
 Проверка синтаксиса:

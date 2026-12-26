@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 from dotenv import load_dotenv
 
@@ -52,6 +53,7 @@ class Settings:
     flow_timeout_sec: int
     target_chat_id: int
     target_chat_title: str
+    indiv_topic_id: Optional[int] = None
 
 
 def load_settings() -> Settings:
@@ -97,6 +99,20 @@ def load_settings() -> Settings:
             f"MULTIBOT_TARGET_CHAT_ID должен быть целым числом, получено: {raw_target_chat!r}"
         ) from exc
 
+    raw_indiv = (
+        os.getenv("MULTIBOT_INDIV_TOPIC_ID")
+        or os.getenv("ZAMENY_INDIV_TOPIC_ID")
+        or ""
+    ).strip()
+    indiv_topic_id: Optional[int] = None
+    if raw_indiv:
+        try:
+            indiv_topic_id = int(raw_indiv)
+        except ValueError as exc:
+            raise SystemExit(
+                f"MULTIBOT_INDIV_TOPIC_ID должен быть целым числом, получено: {raw_indiv!r}"
+            ) from exc
+
     return Settings(
         bot_token=bot_token,
         api_id=api_id,
@@ -111,4 +127,5 @@ def load_settings() -> Settings:
         target_chat_title=(
             os.getenv("MULTIBOT_TARGET_CHAT_TITLE") or "Тетрика: чат преподавателей IT"
         ).strip(),
+        indiv_topic_id=indiv_topic_id,
     )

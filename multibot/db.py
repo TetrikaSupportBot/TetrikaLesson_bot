@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS users (
     offer_kinds TEXT,
     offer_increased_only INTEGER NOT NULL DEFAULT 0,
     bot_enabled INTEGER NOT NULL DEFAULT 1,
+    indiv_enabled INTEGER NOT NULL DEFAULT 1,
     slots_initialized INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -131,6 +132,7 @@ class User:
     offer_kinds: Optional[str] = None
     offer_increased_only: Optional[int] = None
     bot_enabled: Optional[int] = None
+    indiv_enabled: Optional[int] = None
     slots: tuple[UserSlot, ...] = ()
 
     @property
@@ -173,6 +175,11 @@ class User:
     def bot_enabled_value(self) -> bool:
         """Главный переключатель пользователя: False — мониторинг и автоответ выключены."""
         return True if self.bot_enabled is None else bool(self.bot_enabled)
+
+    @property
+    def indiv_enabled_value(self) -> bool:
+        """Отслеживать ли тему «Индивидуальные занятия» (по умолчанию включено)."""
+        return True if self.indiv_enabled is None else bool(self.indiv_enabled)
 
     @property
     def availability_mode_value(self) -> str:
@@ -225,6 +232,7 @@ def _row_to_user(row: sqlite3.Row, slots: Iterable[UserSlot] = ()) -> User:
             row["offer_increased_only"] if "offer_increased_only" in keys else None
         ),
         bot_enabled=row["bot_enabled"] if "bot_enabled" in keys else None,
+        indiv_enabled=row["indiv_enabled"] if "indiv_enabled" in keys else None,
         slots=tuple(slots),
     )
 
@@ -260,6 +268,7 @@ class Database:
             "offer_kinds": "TEXT",
             "offer_increased_only": "INTEGER NOT NULL DEFAULT 0",
             "bot_enabled": "INTEGER NOT NULL DEFAULT 1",
+            "indiv_enabled": "INTEGER NOT NULL DEFAULT 1",
             "slots_initialized": "INTEGER NOT NULL DEFAULT 0",
         }
         for name, sql_type in added.items():
@@ -603,6 +612,15 @@ class Database:
         with self._lock:
             self._conn.execute(
                 "UPDATE users SET bot_enabled = ?, updated_at = ? WHERE tg_user_id = ?",
+                (1 if enabled else 0, _now(), tg_user_id),
+            )
+            self._conn.commit()
+
+    def set_indiv_enabled(self, tg_user_id: int, enabled: bool) -> None:
+        """Переключатель темы «Индивидуальные занятия» (мониторинг, уведомления, автоответ)."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE users SET indiv_enabled = ?, updated_at = ? WHERE tg_user_id = ?",
                 (1 if enabled else 0, _now(), tg_user_id),
             )
             self._conn.commit()

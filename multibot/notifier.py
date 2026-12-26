@@ -73,6 +73,12 @@ async def _offer_fits_recipient(
             payload_data = json.loads(payload_raw)
         except (TypeError, ValueError):
             payload_data = None
+    if (
+        isinstance(payload_data, dict)
+        and payload_data.get("is_indiv")
+        and not user.indiv_enabled_value
+    ):
+        return "индивидуальные замены выключены"
     slots = list(user.slots or ())
     if not slots:
         # Пустой список слотов — заявки не подходят.
