@@ -77,7 +77,9 @@ print("subjects OK")
 
 # 2) database migration on copy of local DB + methods
 db_path = tmp / "multibot.sqlite3"
-shutil.copy2(ROOT / "data" / "multibot.sqlite3", db_path)
+source_db = ROOT / "data" / "multibot.sqlite3"
+if source_db.exists():
+    shutil.copy2(source_db, db_path)
 db = Database(db_path)
 cols = [r[1] for r in db._conn.execute("PRAGMA table_info(users)")]
 assert "tracked_subjects" in cols, cols
@@ -85,6 +87,10 @@ assert "availability_mode" in cols and "custom_availability" in cols, cols
 assert "offer_kinds" in cols and "offer_increased_only" in cols, cols
 tables = [r[0] for r in db._conn.execute("select name from sqlite_master where type='table'")]
 assert "notifications" in tables, tables
+# Изолируем тест от данных исходной БД (на сервере там могут быть реальные пользователи).
+for table in ("notifications", "user_slots", "users", "audit_log"):
+    db._conn.execute(f"DELETE FROM {table}")
+db._conn.commit()
 
 u = db.upsert_user(111, "u1", "One")
 assert u.tracked_subjects is None and u.tracked_subjects_list == list(ALLOWED_SUBJECTS)
